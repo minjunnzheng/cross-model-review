@@ -229,6 +229,13 @@ NOFLATTER='Rules for your answer (these override every tone convention):
 - Findings must be specific: where, why, how to fix it.
 - If the question concerns projects, code or data belonging to the user (not general knowledge), first locate the current-status document for that project and answer from it; ignore this rule for pure general-knowledge questions.'
 
+# Contestants and judges must answer themselves. Codex reads the user's global rule "major
+# method decisions go through xreview / ai-duel", launches xreview mid-duel, gets that call
+# rejected by its own approval guard, and stops to ask the user → empty answer (2026-10-19).
+NODELEGATE='- You are already one participant inside a cross-model comparison. Answer the question yourself, directly. Do not start xreview, ai-duel, delegate or any other model or review workflow, do not call other model CLIs, and do not write files.'
+NOFLATTER+="
+$NODELEGATE"
+
 # Optional project-context injection. Some users keep one index file that lists their
 # projects and points at each project's current-status document. If AI_DUEL_CONTEXT_FILE
 # names such a file and that file exists, the contestants are told to read it first when the
@@ -253,7 +260,7 @@ $FULL" | tee "$OUT/answer.md" | sed 's/^/│Claude│ /'
   else
     capped codex "${CODEX_FLAGS[@]}" -o "$OUT/answer.md" "$NOFLATTER
 
-$FULL" > /dev/null
+$FULL" > /dev/null 2> "$OUT/answer.err"
     cat "$OUT/answer.md"
   fi
 
@@ -303,7 +310,7 @@ capped claude "${CLAUDE_FLAGS[@]}" "$NOFLATTER
 $FULL" | tee "$OUT/claude-1.md" | sed 's/^/│Claude│ /' &
 capped codex  "${CODEX_FLAGS[@]}" -o "$OUT/codex-1.md" "$NOFLATTER
 
-$FULL" > /dev/null &
+$FULL" > /dev/null 2> "$OUT/codex-1.err" &
 wait
 
 # A duel needs two answers. If either side returned nothing — timed out, out of
@@ -319,6 +326,7 @@ if (( ${#MISSING} )); then
   for f in "$OUT/claude-1.md" "$OUT/codex-1.md"; do
     [[ -s "$f" ]] && print -u2 "  ${f:t}: $(head -c 120 "$f")"
   done
+  [[ -s "$OUT/codex-1.err" ]] && { print -u2 "  codex-1.err (tail):"; tail -5 "$OUT/codex-1.err" | sed 's/^/    /' >&2; }
   print -u2 "  A duel needs both sides, so rounds 2 and 3 are skipped."
   print -u2 "  Whatever did arrive is kept in $OUT/ — re-run once the failing CLI is available again."
   exit 1
@@ -343,7 +351,7 @@ $FULL
 Below is another, anonymous answer. Point out its errors, blind spots and omissions directly — do not open by saying what it got right — then give your **improved final answer**.
 Do not guess or mention which model wrote it; discuss only the content itself:
 
-$(cat "$OUT/claude-1.md")" > /dev/null &
+$(cat "$OUT/claude-1.md")" > /dev/null 2> "$OUT/codex-2.err" &
 wait
 
 JUDGES="Claude, Codex"
@@ -403,6 +411,7 @@ $(cat "$OUT/_jia.md")
 [Answer Y]
 $(cat "$OUT/_yi.md")
 
+$NODELEGATE
 $LANG_RULE"
 }
 
@@ -412,7 +421,7 @@ JP_NEUTRAL="$(judge_prompt 'Both answers were written by other AIs; you are a ne
 # Every judge blind-reviews independently, in parallel: the contestant judges plus whichever
 # neutral judges are available.
 capped claude "${CLAUDE_FLAGS[@]}" "$JP_SELF" | tee "$OUT/judge-claude.md" | sed 's/^/│Claude│ /' &
-capped codex  "${CODEX_FLAGS[@]}" -o "$OUT/judge-codex.md" "$JP_SELF" > /dev/null &
+capped codex  "${CODEX_FLAGS[@]}" -o "$OUT/judge-codex.md" "$JP_SELF" > /dev/null 2> "$OUT/judge-codex.err" &
 if (( GROK_ON )); then grok_judge "$JP_NEUTRAL" > "$OUT/judge-grok.md" & fi
 if (( AGY_ON ));  then agy_judge  "$JP_NEUTRAL" > "$OUT/judge-agy.md" & fi
 wait
