@@ -258,6 +258,8 @@ assert_contains "$(ar_last)final.md" 'VERDICT: MINOR REVISION'
 FAKE_REVIEW_MODE=fail expect_fail ar_run -q draft.md > "$SCRATCH/ar-fail.out" 2>&1
 assert_contains "$(ar_last)usage.tsv" $'^review\tclaude\t?\t'
 assert_contains "$SCRATCH/ar-fail.out" 'without a usage report'
+FAKE_CODEX_MODE=429 expect_fail ar_run -q codex draft.md > "$SCRATCH/ar-429.out" 2>&1
+assert_contains "$SCRATCH/ar-429.out" 'codex: \[review\] exceeded retry limit, last status: 429'
 pass "ai-review quick engine choice and token accounting"
 
 print "PASS: all smoke tests"

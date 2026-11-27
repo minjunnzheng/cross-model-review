@@ -10,6 +10,16 @@ while (( $# )); do
   shift
 done
 [[ -n "$out" ]] || { print -u2 "fake codex: no -o"; exit 9; }
+if [[ "${FAKE_CODEX_MODE:-ok}" == "429" ]]; then
+  # What codex 0.159 does when several calls run at once: an empty -o file and the
+  # reason only in the JSONL stream, exit status 0.
+  : > "$out"
+  print -r -- '{"type":"thread.started","thread_id":"fake"}'
+  print -r -- '{"type":"turn.started"}'
+  print -r -- '{"type":"error","message":"exceeded retry limit, last status: 429 Too Many Requests"}'
+  print -r -- '{"type":"turn.failed","error":{"message":"exceeded retry limit, last status: 429 Too Many Requests"}}'
+  exit 0
+fi
 print -r -- $'[LOCATION] fake\nVERDICT: MINOR REVISION — fake codex review' > "$out"
 print -r -- '{"type":"thread.started","thread_id":"fake"}'
 print -r -- '{"type":"turn.started"}'

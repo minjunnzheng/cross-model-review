@@ -122,6 +122,11 @@ run_codex() {  # $1 = call name, $2 = prompt
   local t0=$SECONDS
   capped codex "${CODEX_FLAGS[@]}" --json -o "$OUT/$1.md" "$2" < /dev/null > "$OUT/$1.jsonl" 2>> "$OUT/codex.err" || true
   [[ -f "$OUT/$1.md" ]] || : > "$OUT/$1.md"
+  # codex reports API failures (e.g. "429 Too Many Requests" when several codex
+  # calls run at once) only inside the JSONL stream, while stderr holds nothing
+  # useful. Copy the reason into codex.err so the failure messages can show it.
+  [[ -s "$OUT/$1.md" ]] || jq -r 'select(.type == "turn.failed" or .type == "error") | (.error.message // .message)' \
+      "$OUT/$1.jsonl" 2> /dev/null | tail -1 | sed "s/^/[$1] /" >> "$OUT/codex.err"
   local s=$(( SECONDS - t0 ))
   # codex counts cached tokens inside input_tokens; split them out so the columns
   # mean the same thing for both engines. Sum every turn in case there are several.
@@ -133,6 +138,9 @@ run_codex() {  # $1 = call name, $2 = prompt
       | map(tostring) | join("\t")' \
       "$OUT/$1.jsonl" >> "$USAGE" 2> /dev/null || usage_gap "$1" codex "$s"
 }
+
+# Print the API failure reasons run_codex copied into codex.err, if any.
+codex_reasons() { grep -h '^\[' "$OUT/codex.err" 2> /dev/null | sed 's/^/  codex: /' >&2 || true }
 
 usage_report() {
   awk -F'\t' 'NR == 1 { next }
@@ -199,6 +207,7 @@ if (( QUICK )); then
   # (timeout, quota error, CLI crash), not a review.
   if ! grep -qE '^[[:space:]]*(裁決|VERDICT)' "$OUT/review.md" 2>/dev/null; then
     print -u2 "✗ The reviewer produced no usable review (timed out after ${TO}s, out of quota, or the CLI failed). See $OUT/."
+    codex_reasons
     usage_report >&2
     exit 1
   fi
@@ -233,6 +242,7 @@ for f in logic fact style reader; do
 done
 if (( ${#DROPPED} )); then
   print -u2 "⚠ ${#DROPPED} of 4 reviewers produced no usable review (timed out after ${TO}s, out of quota, or the CLI failed): ${DROPPED[*]}"
+  codex_reasons
   print -u2 "  Continuing with the remaining $(( 4 - ${#DROPPED} )). The report below is thinner than a full run — check $OUT/critic-<lens>.md for the reason."
   (( ${#DROPPED} == 4 )) && { print -u2 "✗ No reviewer produced a review. Stopping."; usage_report >&2; exit 1; }
 fi
@@ -283,7 +293,7 @@ checker_ok() { [[ -s "$1" ]] && grep -qiE 'upheld|overstated|rejected|成立|誇
 CAL_A="$(checker_ok "$OUT/verify-a.md" && cat "$OUT/verify-a.md" || print -r -- '(checker A produced no usable calibration — treat every finding as unverified)')"
 CAL_B="$(checker_ok "$OUT/verify-b.md" && cat "$OUT/verify-b.md" || print -r -- '(checker B produced no usable calibration — treat every finding as unverified)')"
 checker_ok "$OUT/verify-a.md" || print -u2 "⚠ Checker A produced no usable calibration (timeout, quota, or CLI failure)."
-checker_ok "$OUT/verify-b.md" || print -u2 "⚠ Checker B produced no usable calibration (timeout, quota, or CLI failure)."
+checker_ok "$OUT/verify-b.md" || { print -u2 "⚠ Checker B produced no usable calibration (timeout, quota, or CLI failure)."; codex_reasons; }
 
 # ── Round 3: the editor synthesises — only findings that survived checking are
 #    kept, and a revised version is produced ────────────────────────────────
