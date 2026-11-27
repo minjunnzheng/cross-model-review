@@ -1,0 +1,16 @@
+#!/usr/bin/env zsh
+# Fake `codex exec --json -o <file> <prompt>` for the ai-review smoke tests:
+# writes a review with a verdict line to the -o file and prints the JSONL events
+# codex 0.159 emits, including one turn.completed usage record.
+# Kept out of tests/fixtures/ itself so the xreview tests never see a codex on PATH.
+set -eu
+out=""
+while (( $# )); do
+  if [[ "$1" == "-o" ]]; then out="$2"; shift; fi
+  shift
+done
+[[ -n "$out" ]] || { print -u2 "fake codex: no -o"; exit 9; }
+print -r -- $'[LOCATION] fake\nVERDICT: MINOR REVISION — fake codex review' > "$out"
+print -r -- '{"type":"thread.started","thread_id":"fake"}'
+print -r -- '{"type":"turn.started"}'
+print -r -- '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":60,"cache_write_input_tokens":0,"output_tokens":7,"reasoning_output_tokens":3}}'

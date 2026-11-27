@@ -241,4 +241,23 @@ print -r -- "{\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"Edit\"
 [[ -z "$(print -r -- 'not-json' | python3 "$ROOT/hooks/xreview-guard.py")" ]] || fail "malformed hook input did not fail open"
 pass "Stop hook marker and failure semantics"
 
+# ai-review quick mode: -q picks the engine, and every call leaves a usage.tsv row
+# with the token counts the CLI reported (codex's cached tokens split out of input).
+AR_DIR="$SCRATCH/ai-review"
+mkdir -p "$AR_DIR"
+print -r -- 'A short draft with one claim.' > "$AR_DIR/draft.md"
+ar_run() { (cd "$AR_DIR" && env PATH="$FAKEBIN/ai-review-codex:$FAKEBIN:$PATH" AI_REVIEW_VAULT="$AR_DIR/no-vault" "$ROOT/bin/ai-review" "$@") }
+ar_last() { print -r -- "$(ls -td "$AR_DIR"/.ai-review/*/ | head -1)" }
+ar_run -q draft.md > "$SCRATCH/ar-claude.out" 2>&1 || fail "ai-review -q (claude) failed: $(cat "$SCRATCH/ar-claude.out")"
+assert_contains "$(ar_last)usage.tsv" $'^review\tclaude\t11\t22\t33\t44\t4\t'
+assert_contains "$(ar_last)final.md" 'VERDICT: PASS'
+assert_contains "$SCRATCH/ar-claude.out" 'output 44 (reasoning 4)'
+ar_run -q codex draft.md > "$SCRATCH/ar-codex.out" 2>&1 || fail "ai-review -q codex failed: $(cat "$SCRATCH/ar-codex.out")"
+assert_contains "$(ar_last)usage.tsv" $'^review\tcodex\t40\t0\t60\t7\t3\t'
+assert_contains "$(ar_last)final.md" 'VERDICT: MINOR REVISION'
+FAKE_REVIEW_MODE=fail expect_fail ar_run -q draft.md > "$SCRATCH/ar-fail.out" 2>&1
+assert_contains "$(ar_last)usage.tsv" $'^review\tclaude\t?\t'
+assert_contains "$SCRATCH/ar-fail.out" 'without a usage report'
+pass "ai-review quick engine choice and token accounting"
+
 print "PASS: all smoke tests"

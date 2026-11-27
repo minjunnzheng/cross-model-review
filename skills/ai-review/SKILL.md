@@ -16,8 +16,15 @@ Tool: `ai-review` (must be on PATH; see the package README).
 ```
 ai-review draft.md          # full: 4 lenses in parallel + rebuttal filter + revised draft
 ai-review -q draft.md       # quick: single reviewer, one pass, about a minute
+ai-review -q codex draft.md # quick with codex as the reviewer (claude is the default)
 ai-review - < draft.md      # read from stdin
 ```
+
+Every run writes `usage.tsv` in its run directory: one row per model call with
+the input, cache-write, cache-read, output and reasoning tokens that the CLI
+itself reported. The run ends by printing the totals. Each CLI call also carries
+its own system prompt (roughly 20–33k tokens, mostly cache), so the totals
+exceed the size of the draft and the replies.
 
 ## Why it is shaped this way (do not optimise these away)
 
