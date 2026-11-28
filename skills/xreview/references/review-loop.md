@@ -5,6 +5,25 @@
 - Plan still only in the conversation -> write it out as an md file first (project directory or scratchpad), **then** submit it. The reviewer has to be able to re-read the file to see what you changed.
 - **Keep one working directory throughout the review.** `.xreview/` is relative to cwd. Use the session scratchpad when project rules require temporary artifacts outside the repo, and reference project files by absolute path. If the project permits review artifacts inside its repo, exclude `.xreview/` in `.gitignore`.
 
+### 0b. Shape the plan file: evidence apart from inference
+A reviewer handed conclusions tends to adopt them, even when it could check the
+facts itself; handed the facts, it reasons on its own. So the plan file keeps
+the two apart:
+
+- **Evidence** — what was actually observed, verbatim: command output, file
+  excerpts with `path:line`, test results, quotes with their source. No
+  interpretation in this section.
+- **Inference** — the author's reasoning and the plan built on that evidence,
+  each step pointing to the evidence item it rests on. Anything with no evidence
+  item behind it is labelled as an assumption.
+- **What the reviewer cannot see** — what the author holds that is not in the
+  file: run logs, earlier conversation, conditions the user gave verbally,
+  results from other sessions. One line each. When the reviewer needs one, it
+  asks for that item by name, and the author pastes it into **Evidence**.
+
+Telling the reviewer that part of the facts is on the author's side, and which
+part, is what lets it ask for them instead of reasoning around the gap.
+
 ### 1. Open the review
 ```
 xreview start --label <short-name> <plan file>
@@ -28,7 +47,7 @@ A review may take several minutes without producing a final reply. Silence alone
 Every finding has exactly two exits, **a third one is not allowed**:
 
 - **Fix it** -> edit the plan file directly (use Edit, do not just promise it in your reply).
-- **Push back** -> give a concrete reason or evidence and convince the reviewer instead.
+- **Push back** -> convince the reviewer with evidence: quote the command output, file excerpt or source (`path:line`) and add it to the plan's **Evidence** section. A pushback that only restates the conclusion ("this is correct", "already handled") is not a pushback.
 
 Forbidden:
 - Pretending a problem does not exist, glossing over it, or treating "later" as having handled it.
@@ -48,7 +67,7 @@ Feed long replies from stdin with a heredoc:
 xreview round --session <dir> - <<'EOF'
 Point by point:
 1. <item> -> fixed, see plan item N / file:line
-2. <item> -> pushing back: <reason and evidence>. If you still insist, say exactly what you are insisting on under <assumption>.
+2. <item> -> pushing back: <evidence, quoted, with path:line or command>, then the reasoning. If you still insist, say exactly what you are insisting on under <assumption>.
 EOF
 ```
 `xreview round` attaches the plan file's diff automatically, so you do not need to re-paste the full text.
