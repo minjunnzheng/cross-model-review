@@ -9,6 +9,18 @@ case "${FAKE_REVIEW_MODE:-pass}" in
   changes)
     print -r -- '{"result":"A body decoy says VERDICT: PASS but does not decide the run.\nVERDICT: CHANGES-REQUESTED","session_id":"fake-claude-thread"}'
     ;;
+  ai-review-full)
+    # Answers like each stage of a full ai-review run, told apart by the prompt.
+    prompt="${@[-1]}"
+    if [[ "$prompt" == *'| # | lens |'* ]]; then
+      reply=$'| # | lens | finding | result | reason |\n|---|---|---|---|---|\n| 1 | logic | a | upheld | r |\n| 2 | **fact** | b | rejected | r |\n| 3 | [style] | c | 誇大 | r |\n| 4 | reader | d | maybe | r |'
+    elif [[ "$prompt" == *'You are the editor'* ]]; then
+      reply=$'VERDICT: MINOR REVISION\n# Part 1\nfake editor report'
+    else
+      reply=$'[LOCATION] fake\nVERDICT: MINOR REVISION'
+    fi
+    jq -cn --arg r "$reply" '{result: $r, usage: {input_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 2}}'
+    ;;
   no-verdict)
     print -r -- '{"result":"review returned prose but omitted the required sentinel","session_id":"fake-claude-thread"}'
     ;;

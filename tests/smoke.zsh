@@ -262,4 +262,19 @@ FAKE_CODEX_MODE=429 expect_fail ar_run -q codex draft.md > "$SCRATCH/ar-429.out"
 assert_contains "$SCRATCH/ar-429.out" 'codex: \[review\] exceeded retry limit, last status: 429'
 pass "ai-review quick engine choice and token accounting"
 
+# ai-review full mode: the checkers' tables are counted per lens by the script.
+# Checker A (claude) marks logic upheld, **fact** rejected, [style] 誇大 (overstated)
+# and reader with an unknown word; checker B (codex) marks logic overstated, fact rejected.
+FAKE_REVIEW_MODE=ai-review-full ar_run draft.md > "$SCRATCH/ar-full.out" 2>&1 || fail "ai-review full run failed: $(cat "$SCRATCH/ar-full.out")"
+assert_contains "$(ar_last)lens-tally.tsv" $'^A\tlogic\t1\t0\t0\t0$'
+assert_contains "$(ar_last)lens-tally.tsv" $'^A\tfact\t0\t0\t1\t0$'
+assert_contains "$(ar_last)lens-tally.tsv" $'^A\tstyle\t0\t1\t0\t0$'
+assert_contains "$(ar_last)lens-tally.tsv" $'^A\treader\t0\t0\t0\t1$'
+assert_contains "$(ar_last)lens-tally.tsv" $'^B\tlogic\t0\t1\t0\t0$'
+assert_contains "$(ar_last)lens-tally.tsv" $'^B\tfact\t0\t0\t1\t0$'
+assert_contains "$SCRATCH/ar-full.out" '^| logic | 1 / 0 / 0 | 0 / 1 / 0 |$'
+assert_contains "$SCRATCH/ar-full.out" '^| reader | 0 / 0 / 0 (+1 unread) | — |$'
+assert_contains "$(ar_last)usage.tsv" $'^final\tclaude\t'
+pass "ai-review full mode per-lens calibration tally"
+
 print "PASS: all smoke tests"

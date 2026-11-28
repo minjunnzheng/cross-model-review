@@ -156,6 +156,58 @@ usage_report() {
     }' "$USAGE"
 }
 
+# ── Per-lens calibration tally ────────────────────────────────────────────────
+# Counted by this script from the checkers' tables, not by a model, so the numbers
+# are what the checkers actually marked. A lens whose findings keep coming back
+# "rejected" run after run is the one whose prompt needs work; the totals alone
+# cannot show which lens that is. Rows the script cannot read (no lens or no
+# result word) are counted as "unread" rather than dropped.
+lens_tally() {
+  local f tag
+  print -r -- $'checker\tlens\tupheld\toverstated\trejected\tunread' > "$OUT/lens-tally.tsv"
+  for tag in A:verify-a B:verify-b; do
+    f="$OUT/${tag#*:}.md"
+    checker_ok "$f" || continue
+    awk -F'|' -v ck="${tag%%:*}" '
+      function clean(x) { x = tolower(x); gsub(/[*`\[\]]/, "", x); gsub(/^[[:space:]]+|[[:space:]]+$/, "", x); return x }
+      /^[[:space:]]*\|/ {
+        lens = ""; res = ""
+        for (i = 2; i < NF; i++) {
+          c = clean($i)
+          if (lens == "" && c ~ /^(logic|fact|style|reader)$/) lens = c
+          else if (res == "" && c ~ /^(upheld|overstated|rejected)$/) res = c
+          else if (res == "" && c == "不成立") res = "rejected"
+          else if (res == "" && c == "成立") res = "upheld"
+          else if (res == "" && c == "誇大") res = "overstated"
+        }
+        if (lens == "" && res == "") next
+        if (lens == "") lens = "?"
+        if (res == "") res = "unread"
+        n[lens, res]++; seen[lens] = 1
+      }
+      END {
+        split("logic fact style reader ?", order, " ")
+        for (k = 1; k <= 5; k++) { l = order[k]; if (!(l in seen)) continue
+          printf "%s\t%s\t%d\t%d\t%d\t%d\n", ck, l, n[l, "upheld"], n[l, "overstated"], n[l, "rejected"], n[l, "unread"] }
+      }' "$f" >> "$OUT/lens-tally.tsv"
+  done
+  awk -F'\t' 'NR == 1 { next }
+    { c[$2, $1] = sprintf("%d / %d / %d%s", $3, $4, $5, ($6 ? sprintf(" (+%d unread)", $6) : ""))
+      if (!($1 in ck)) { ck[$1] = 1; cks[++m] = $1 }
+      if (!($2 in ln)) { ln[$2] = 1; lns[++n] = $2 } }
+    END {
+      print "## Per-lens calibration (upheld / overstated / rejected, counted from the checker tables)"
+      print ""
+      if (!n) { print "(no checker table could be read)"; exit }
+      h = "| lens"; d = "|---"
+      for (j = 1; j <= m; j++) { h = h " | checker " cks[j]; d = d "|---" }
+      print h " |"; print d "|"
+      for (i = 1; i <= n; i++) { r = "| " lns[i]
+        for (j = 1; j <= m; j++) r = r " | " ((lns[i], cks[j]) in c ? c[lns[i], cks[j]] : "—")
+        print r " |" }
+    }' "$OUT/lens-tally.tsv" > "$OUT/lens-tally.md"
+}
+
 # ── Anti-flattery core: anonymous-submission framing + praise banned + itemised
 #    format + anti-fabrication warning + a forced verdict ──────────────────────
 PREAMBLE='You are a reviewer known for being severe. The article below is an ANONYMOUS THIRD-PARTY SUBMISSION — the author is not present, you owe the author nothing, and your comments are seen only by the editor, never by the author. Your job is to find problems, not to hand out approval.
@@ -267,7 +319,10 @@ grep -hE '^(裁決|VERDICT)' "$OUT"/critic-*.md 2>/dev/null | sed 's/^/|VERDICT|
 echo "▶ Round 2: two checkers calibrate the findings point by point (filtering fabricated/overstated ones)…"
 REFUTE_PROMPT="Reviewers sometimes overstate or fabricate problems in order to look rigorous (especially when they have been told they MUST find something wrong).
 Below are an anonymous article and the findings of several reviewers. Check each finding against the original text, point by point, and decide whether it really holds.
-Output a table: | # | finding in brief (≤20 words) | result (upheld/overstated/rejected) | reason |
+Output a table: | # | lens | finding in brief (≤20 words) | result | reason |
+- lens = the tag of the reviewer the finding came from, copied from its \"## Reviewer [...]\" heading: logic, fact, style or reader.
+- result = upheld, overstated or rejected.
+- Write the lens and result cells with exactly those English words, even when the rest of the table is in another language: the script counts them.
 Calibration rules:
 - upheld     = the original text really does have this problem, and the suggested fix is workable.
 - overstated = there is something to it, but the severity is inflated, or the suggested fix goes too far.
@@ -341,6 +396,10 @@ if [[ ! -s "$OUT/final.md" ]] || ! grep -qiE 'ACCEPT|MINOR REVISION|MAJOR REVISI
 fi
 sed 's/^/|EDITOR| /' "$OUT/final.md"
 
+lens_tally
+echo
+cat "$OUT/lens-tally.md"
+
 fi  # QUICK
 
 echo
@@ -361,6 +420,7 @@ if [[ -d "$VAULT" ]]; then
     print -r -- "---"
     print -r -- ""
     cat "$OUT/final.md"
+    [[ -s "$OUT/lens-tally.md" ]] && { print -r -- ""; cat "$OUT/lens-tally.md"; }
   } > "$NOTE"
   echo
   echo "✅ Done. Filed in Obsidian: ${NOTE#$HOME/}"
