@@ -42,6 +42,11 @@ models each answering something they imagined.
 2. **Round 3 is a double-blind claim-level verdict**, not "which do you prefer".
    Claims are compared one by one, without knowing who wrote which, so it cannot
    collapse into mutual flattery or into whoever wrote more confidently.
+   The judges also see both Round 1 answers, and each claim is tagged with its
+   origin: only claims both sides made in Round 1 count as ✅ independent
+   consensus; a claim one side adopted after reading the other in Round 2 is
+   listed under 🔁 as a single source, because an exchange pulls both sides
+   toward each other.
 3. **The third-party neutral judge is off by default.** Adding Grok or
    Antigravity requires setting `AI_DUEL_NEUTRAL=auto` (or `grok` / `agy` /
    `grok,agy`). It deliberately does not auto-enable on PATH detection: which

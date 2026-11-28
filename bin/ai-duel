@@ -364,8 +364,10 @@ fi
 # Randomly swap the order and anonymise to X / Y, so no judge knows who wrote which
 if (( RANDOM % 2 == 0 )); then
   JIA="$OUT/claude-2.md"; YI="$OUT/codex-2.md"; MAP="X=Claude, Y=Codex"
+  JIA1="$OUT/claude-1.md"; YI1="$OUT/codex-1.md"
 else
   JIA="$OUT/codex-2.md";  YI="$OUT/claude-2.md"; MAP="X=Codex, Y=Claude"
+  JIA1="$OUT/codex-1.md"; YI1="$OUT/claude-1.md"
 fi
 print -r -- "$MAP" > "$OUT/_mapping.txt"
 
@@ -382,6 +384,12 @@ scrub_identity_leaks() {
 }
 scrub_identity_leaks < "$JIA" > "$OUT/_jia.md"
 scrub_identity_leaks < "$YI"  > "$OUT/_yi.md"
+# The judges also get each side's Round 1 answer, written before either side had seen
+# the other. Round 2 is an exchange, and an exchange pulls both sides toward each
+# other: a claim both final answers share may be one side's idea that the other
+# simply adopted. Only a claim both sides made in Round 1 is independent agreement.
+scrub_identity_leaks < "$JIA1" > "$OUT/_jia1.md"
+scrub_identity_leaks < "$YI1"  > "$OUT/_yi1.md"
 
 # The verdict prompt carries one of two identity lines: contestant judge (Claude/Codex — one
 # of the answers may be their own) or neutral judge (Grok/agy, which did not compete).
@@ -390,17 +398,20 @@ judge_prompt() {  # $1 = identity line
   print -r -- "Original question:
 $FULL
 
-Below are two **anonymous** answers (X and Y). $1
+Below are two **anonymous** final answers (X and Y). $1
+Each side first answered alone (Round 1, given below as X-R1 and Y-R1), then read the other's answer and revised (the final answers X and Y). Judge the final answers; use X-R1 and Y-R1 only to tell where each claim came from.
 If a name such as Claude, Codex, OpenAI or Anthropic appears in an answer, first decide whether it is a product/tool being discussed or a clue to the author identity; ignore only the latter.
 Do not judge which answer is better overall. Deliver a **claim-level verdict**:
 
 Step 1 | Extract atomic claims: split the key assertions of X and of Y into separate claims.
 Step 2 | Judge each claim one by one and output a table with these columns:
-| Claim | Supported by (X/Y/both/neither) | Evidence level (tested/CLI help/official docs/reasoning only/none) | Verdict (correct/wrong/uncertain) | Basis |
+| Claim | Supported by (X/Y/both/neither) | Origin (R1 both / adopted in R2 / one side only) | Evidence level (tested/CLI help/official docs/reasoning only/none) | Verdict (correct/wrong/uncertain) | Basis |
+  - **Origin**: \"R1 both\" = X-R1 and Y-R1 each already made the claim, independently. \"adopted in R2\" = both final answers make it, but only one side's Round 1 answer did, so the other side took it over after reading it. \"one side only\" = only one final answer makes it. Decide this from X-R1 and Y-R1, not from how confident the final answers sound.
   - **Verifiable facts** (commands, flags, APIs, numbers): the evidence level must be a real test or documentation, otherwise the verdict is always \"uncertain\". A confident tone is not grounds for calling something correct.
   - **Executable questions** (code, whether a command is right): state plainly that a real test / CLI help / lint / diff decides it, not a vote between models.
-Step 3 | Summarise by category, under exactly these four headings:
-## ✅ Model consensus (both X and Y claim it, with evidence)
+Step 3 | Summarise by category, under exactly these five headings:
+## ✅ Independent consensus (origin \"R1 both\": both sides claimed it before seeing each other, with evidence)
+## 🔁 Agreed only after the exchange (origin \"adopted in R2\"; one side's idea, so it counts as a single source, not as agreement)
 ## ⚖️ Needs a human decision (X and Y conflict and you cannot settle it with evidence)
 ## 🔬 Needs a source or a real test (important, no external evidence available yet)
 ## 🛠️ Executable questions (settled by a test or a command, not by voting)
@@ -410,6 +421,12 @@ $(cat "$OUT/_jia.md")
 
 [Answer Y]
 $(cat "$OUT/_yi.md")
+
+[X-R1: X's Round 1 answer, written alone]
+$(cat "$OUT/_jia1.md")
+
+[Y-R1: Y's Round 1 answer, written alone]
+$(cat "$OUT/_yi1.md")
 
 $NODELEGATE
 $LANG_RULE"
@@ -451,6 +468,7 @@ fi
   print -r -- "> ⚖️ Blind-review mapping: **$MAP** (the judges saw anonymous X/Y, randomly swapped, with identity clues scrubbed)"
   print -r -- "> **Limits of the method (stated honestly)**: double-blind review can only **reduce and expose** bias. It cannot make an argument correct."
   print -r -- "> \"The conclusions agree\" = **model consensus**, which is not the same as truth — the models may share a preference for answers that are complete and confident rather than factually right."
+  print -r -- "> ✅ lists only claims both sides made **in Round 1, before seeing each other**. Claims one side took over after reading the other in Round 2 are under 🔁 and count as one source, not two."
   if (( GROK_ON || AGY_ON )); then
     print -r -- "> Judging panel: contestants Claude/Codex (family-level self-preference can survive the blinding) + neutral judge(s) ${JUDGES#Claude, Codex, }. Anything marked 🔬/🛠️ **must be confirmed by you** against documentation or a real test."
   else
