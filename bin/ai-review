@@ -350,6 +350,8 @@ CAL_A="$(checker_ok "$OUT/verify-a.md" && cat "$OUT/verify-a.md" || print -r -- 
 CAL_B="$(checker_ok "$OUT/verify-b.md" && cat "$OUT/verify-b.md" || print -r -- '(checker B produced no usable calibration — treat every finding as unverified)')"
 checker_ok "$OUT/verify-a.md" || print -u2 "⚠ Checker A produced no usable calibration (timeout, quota, or CLI failure)."
 checker_ok "$OUT/verify-b.md" || { print -u2 "⚠ Checker B produced no usable calibration (timeout, quota, or CLI failure)."; codex_reasons; }
+# Count right after the checkers, so the tally exists even if the editor fails.
+lens_tally
 
 # ── Round 3: the editor synthesises — only findings that survived checking are
 #    kept, and a revised version is produced ────────────────────────────────
@@ -391,12 +393,12 @@ if [[ ! -s "$OUT/final.md" ]] || ! grep -qiE 'ACCEPT|MINOR REVISION|MAJOR REVISI
   print -u2 "  Round 1 and 2 survived — the reviewer findings are in $OUT/criticisms.md"
   print -u2 "  and the calibrations in $OUT/verify-a.md / verify-b.md. Re-run just the"
   print -u2 "  synthesis later rather than repeating the whole review."
+  cat "$OUT/lens-tally.md" >&2
   usage_report >&2
   exit 1
 fi
 sed 's/^/|EDITOR| /' "$OUT/final.md"
 
-lens_tally
 echo
 cat "$OUT/lens-tally.md"
 
