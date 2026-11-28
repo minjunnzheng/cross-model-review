@@ -93,8 +93,9 @@ capped() { perl -e 'alarm shift; exec @ARGV' "$TO" "$@"; }
 #   cache_write  input tokens written to the prompt cache
 #   cache_read   input tokens served from the prompt cache
 #   output       output tokens as the CLI reports them
-#   reasoning    thinking/reasoning tokens as the CLI reports them (claude counts
-#                them inside output; codex reports them as a separate field)
+#   reasoning    thinking/reasoning tokens as the CLI reports them; both claude
+#                and codex already count them inside output, so this column is a
+#                breakdown of output and is never added on top of it
 #   seconds      wall-clock time of the call
 # Both CLIs carry their own system prompt and tool definitions on every call
 # (about 20–33k tokens, mostly cache), so these totals are larger than the
