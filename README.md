@@ -23,9 +23,9 @@ Code does not expand `~` there.
 
 | Item | What it does | Needs |
 |---|---|---|
-| `xreview` | Cross-model review loop: hand a plan to a different model family, exchange rounds in one persistent reviewer thread, stamp the exact reviewed snapshot only on consensus | **Two model families**: the reviewer (`codex` by default; `claude` / `grok` as alternatives) must differ from the author's. With only `claude` installed, a Claude Code session can review only via `XREVIEW_ALLOW_SELF=1` — which defeats the point |
+| `xreview` | Cross-model review loop: hand a plan to a different model family, exchange rounds in one persistent reviewer thread, stamp the exact reviewed snapshot only on consensus | **Two model families**: the reviewer (`codex` by default; `claude` / `grok` / `agy` as alternatives) must differ from the author's. With only `claude` installed, a Claude Code session can review only via `XREVIEW_ALLOW_SELF=1` — which defeats the point |
 | `ai-duel` | Same question to two models, both cold, one peer-critique round, then a double-blind claim-level verdict | `claude` + `codex` for the full duel; `-q claude` / `-q codex` quick follow-up needs only the named CLI |
-| `ai-review` | Anti-flattery manuscript review: author anonymised, 4 lenses in parallel, rebuttal round, revised draft | `claude` + `codex` for the full run; `-q` quick mode needs `claude` only |
+| `ai-review` | Anti-flattery manuscript review: author anonymised, 4 lenses in parallel, rebuttal round, revised draft | `claude` + `codex` for the full run; `-q` quick mode needs only the named CLI (`claude` by default, or `-q codex` / `-q agy`) |
 | `hooks/xreview-guard.py` | Stop hook: refuses to let a Claude Code session finish while a plan file has no PASS marker. Inert until you drop a `.xreview-guard` file in a directory | Claude Code |
 
 ---
@@ -238,13 +238,15 @@ terminal) fails open. Force self-review with `XREVIEW_ALLOW_SELF=1`.
 | Codex (default) | nothing to set | standing choice — strongest at code, config and plan mechanics |
 | Claude | automatic when the author is Codex; or `--reviewer claude` | Codex is the author, or Codex is out of quota |
 | Grok 4.6 | `--reviewer grok` | a second opinion after a Codex PASS you distrust; Codex is out of quota |
+| Gemini via agy | `--reviewer agy` | a third family (the Antigravity CLI, Gemini models); never picked by default |
 
 Pick the engine once, at `start`, as `--reviewer ENGINE[:MODEL]` —
 `xreview start --reviewer grok:grok-4.6 plan.md` (`XREVIEW_REVIEWER`
 works too; the flag wins). The engine and model are pinned into the
 session, so `round` and `stamp` need nothing set. Model precedence:
 `-m MODEL`, then the `:MODEL` half of `--reviewer`, then
-`XREVIEW_CODEX_MODEL` / `XREVIEW_CLAUDE_MODEL` / `XREVIEW_GROK_MODEL`.
+`XREVIEW_CODEX_MODEL` / `XREVIEW_CLAUDE_MODEL` / `XREVIEW_GROK_MODEL` /
+`XREVIEW_AGY_MODEL`.
 
 How a spec resolves:
 
@@ -254,6 +256,8 @@ How a spec resolves:
 | `--reviewer codex` | codex | codex's own default (`~/.codex/config.toml`) |
 | `--reviewer grok:grok-4.6` | grok | grok-4.6 |
 | `--reviewer claude:opus` | claude | opus |
+| `--reviewer agy` | agy | gemini-4-neon-high |
+| `--reviewer agy:gemini-4-neon-xhigh` | agy | gemini-4-neon-xhigh |
 | `--reviewer codex -m gpt-5.3-codex-spark` | codex | gpt-5.3-codex-spark (`-m` wins over `:MODEL`) |
 
 The resolved engine and model are recorded in the session `meta` and in the

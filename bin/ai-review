@@ -9,6 +9,7 @@
 # Usage: ai-review draft.md          # full: 4 lenses in parallel + double rebuttal filter + revised version
 #        ai-review -q draft.md       # quick: one reviewer, one round, about 1 minute
 #        ai-review -q codex draft.md # quick, with codex as the single reviewer
+#        ai-review -q agy draft.md   # quick, with agy (Antigravity, a Gemini model) as the reviewer
 #        ai-review - < draft.md      # read from stdin
 #   Every run writes usage.tsv in its run directory: the token counts each model
 #   CLI itself reported for each call (see "Token accounting" below).
@@ -18,8 +19,10 @@ usage() {
   print -u2 "Usage: ai-review draft.md          # full: 4 lenses + rebuttal filter + revised version (needs claude + codex)"
   print -u2 "       ai-review -q draft.md       # quick: single reviewer (claude by default), skips the rebuttal round"
   print -u2 "       ai-review -q codex draft.md # quick with codex as the reviewer (-q claude is the default)"
+  print -u2 "       ai-review -q agy draft.md   # quick with agy (Antigravity CLI, a Gemini model) as the reviewer"
   print -u2 "       ai-review - < draft.md      # read from stdin"
-  print -u2 "Models: AI_REVIEW_CLAUDE_MODEL (default opus), AI_REVIEW_CODEX_MODEL (default: codex's own default)"
+  print -u2 "Models: AI_REVIEW_CLAUDE_MODEL (default opus), AI_REVIEW_CODEX_MODEL (default: codex's own default),"
+  print -u2 "        AI_REVIEW_AGY_MODEL (default gemini-4-neon-high)"
   print -u2 "Env:    AI_REVIEW_LANG / AI_LANG (reply language, default en), AI_REVIEW_VAULT, AI_REVIEW_CONTEXT_FILE"
   print -u2 "Output: <run dir>/usage.tsv lists the tokens each CLI reported for each call"
 }
@@ -30,8 +33,10 @@ QMODEL=claude
 if [[ "${1:-}" == "-q" || "${1:-}" == "--quick" ]]; then
   QUICK=1; shift
   # Optional engine name right after -q (same shape as ai-duel's -q claude / -q codex).
-  # A draft file literally named "claude" or "codex" has to be passed as ./codex.
-  if [[ "${1:-}" == "claude" || "${1:-}" == "codex" ]]; then QMODEL="$1"; shift; fi
+  # A draft file literally named "claude", "codex" or "agy" has to be passed as ./codex.
+  # agy is only ever used when it is named here: the full run stays claude + codex, so the
+  # draft never goes to a third provider unless the caller asked for that out loud.
+  if [[ "${1:-}" == "claude" || "${1:-}" == "codex" || "${1:-}" == "agy" ]]; then QMODEL="$1"; shift; fi
 fi
 
 # ── Output language ──────────────────────────────────────────────
@@ -63,6 +68,9 @@ fi
 if (( ! QUICK )) || [[ "$QMODEL" == "codex" ]]; then
   command -v codex > /dev/null 2>&1 || { print -u2 "✗ Required CLI not found: codex"; exit 1; }
 fi
+if (( QUICK )) && [[ "$QMODEL" == "agy" ]]; then
+  command -v agy > /dev/null 2>&1 || { print -u2 "✗ Required CLI not found: agy"; exit 1; }
+fi
 
 mkdir -p .ai-review
 OUT=".ai-review/$(date +%Y%m%d-%H%M%S)-$$-$RANDOM"
@@ -74,6 +82,14 @@ print -r -- "$TEXT" > "$OUT/draft.md"
 CLAUDE_FLAGS=(-p --no-session-persistence --model "${AI_REVIEW_CLAUDE_MODEL:-opus}")
 CODEX_FLAGS=(exec --ephemeral --skip-git-repo-check -s read-only)
 [[ -n "${AI_REVIEW_CODEX_MODEL:-}" ]] && CODEX_FLAGS+=(-m "$AI_REVIEW_CODEX_MODEL")
+# agy: --settings pins its Default permission mode whatever the user saved, so a headless
+# run never approves an edit by itself; with the sandbox on top the reviewer can read
+# files and nothing else.
+AGY_MODEL="${AI_REVIEW_AGY_MODEL:-gemini-4-neon-high}"
+AGY_FLAGS=(--output-format json --sandbox --settings '{"agentMode":""}' --model "$AGY_MODEL")
+# A headless agy run cannot ask for permission: a shell command or a file write is
+# auto-denied and ends the turn with an empty reply. Say so before the charter.
+AGY_GUARD='Tool limits for this run: you can read and search files, and nothing else. Do not run shell commands and do not write or edit files — this is a headless run, such a call is auto-denied and ends your turn at once with no review delivered. Deliver the whole review as your reply text.'
 
 # ── Wall-clock cap on every model call ────────────────────────────────────────
 # Without one, a single hung CLI call blocks the entire run indefinitely: no
@@ -140,8 +156,33 @@ run_codex() {  # $1 = call name, $2 = prompt
       "$OUT/$1.jsonl" >> "$USAGE" 2> /dev/null || usage_gap "$1" codex "$s"
 }
 
-# Print the API failure reasons run_codex copied into codex.err, if any.
-codex_reasons() { grep -h '^\[' "$OUT/codex.err" 2> /dev/null | sed 's/^/  codex: /' >&2 || true }
+# agy -p --output-format json prints one object: the reply in .response, the reason
+# of a failed run in .error, and tool calls headless mode had to deny in .denied_actions.
+# Its usage counts cached input apart from input_tokens and thinking inside output_tokens,
+# which is already the meaning of the usage.tsv columns. The prompt can only be passed as
+# the argument of -p (no stdin, no prompt file).
+run_agy() {  # $1 = call name, $2 = prompt
+  local t0=$SECONDS
+  capped agy "${AGY_FLAGS[@]}" -p "$AGY_GUARD
+
+$2" < /dev/null > "$OUT/$1.json" 2>> "$OUT/agy-stderr.log" || true
+  jq -r '(.response // "") | select(length > 0)' "$OUT/$1.json" > "$OUT/$1.md" 2> /dev/null || : > "$OUT/$1.md"
+  [[ -s "$OUT/$1.md" ]] || jq -r '(.error // empty), ((.denied_actions // []) | map(.action) | if length > 0 then "tool call auto-denied in headless mode: " + join(", ") else empty end)' \
+      "$OUT/$1.json" 2> /dev/null | tail -1 | sed "s/^/[$1] /" >> "$OUT/agy.err"
+  local s=$(( SECONDS - t0 ))
+  jq -er --arg c "$1" --arg s "$s" '.usage
+      | [$c, "agy", .input_tokens, 0, (.cache_read_tokens // 0), .output_tokens, (.thinking_tokens // 0), $s]
+      | if .[2] == null or .[5] == null or (.[2] == 0 and .[5] == 0) then error("no usage") else map(tostring) | join("\t") end' \
+      "$OUT/$1.json" >> "$USAGE" 2> /dev/null || usage_gap "$1" agy "$s"
+}
+
+# Print the failure reasons run_codex / run_agy copied into codex.err / agy.err, if any.
+codex_reasons() {
+  local e
+  for e in codex agy; do
+    grep -h '^\[' "$OUT/$e.err" 2> /dev/null | sed "s/^/  $e: /" >&2 || true
+  done
+}
 
 usage_report() {
   awk -F'\t' 'NR == 1 { next }
@@ -251,7 +292,8 @@ $TEXT"
 # ── Quick mode: one reviewer, one round (all aspects), skipping both the
 #    rebuttal round and the revised version ────────────────────────────────
 if (( QUICK )); then
-  if [[ "$QMODEL" == "codex" ]]; then QLABEL="codex ${AI_REVIEW_CODEX_MODEL:-(codex default model)}"
+  if [[ "$QMODEL" == "agy" ]]; then QLABEL="agy $AGY_MODEL"
+  elif [[ "$QMODEL" == "codex" ]]; then QLABEL="codex ${AI_REVIEW_CODEX_MODEL:-(codex default model)}"
   else QLABEL="claude ${AI_REVIEW_CLAUDE_MODEL:-opus}"; fi
   echo "⚡ Quick review (single reviewer: $QLABEL)…"
   "run_$QMODEL" review "$(mk_prompt 'You cover every aspect single-handed: argument and structure, content and facts, wording and expression, the reader view.')"

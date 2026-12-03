@@ -130,7 +130,8 @@ capped() { perl -e 'alarm shift; exec @ARGV' "$TO" "$@" < /dev/null; }
 #
 # Grok: prefers the official grok CLI (uses the subscription login, zero marginal cost); with
 #       no CLI but XAI_API_KEY + jq present it goes through the API instead.
-#       Antigravity: needs the agy CLI on PATH.
+#       Antigravity: needs the agy CLI on PATH. It judges on a Gemini model
+#       (AI_DUEL_AGY_MODEL, default gemini-4-neon-high; `agy models` lists them).
 GROK_ON=0; GROK_VIA=""; AGY_ON=0
 case "${AI_DUEL_NEUTRAL:-}" in
   ""|off|0|no|false) NEUTRAL="" ;;
@@ -157,10 +158,16 @@ if [[ -n "$NEUTRAL" ]]; then
   if (( WANT_AGY )); then
     AGY_BIN="${AI_DUEL_AGY_BIN:-$(command -v agy 2>/dev/null || true)}"
     [[ -z "$AGY_BIN" && -x "$HOME/.local/bin/agy" ]] && AGY_BIN="$HOME/.local/bin/agy"
-    if [[ -n "$AGY_BIN" ]]; then
-      AGY_ON=1
-    else
+    # The model must stay in the Gemini family — the agy model list includes Claude, and
+    # a judge running on Claude would be in the same family as a contestant, which breaks
+    # neutrality outright.
+    AGY_MODEL="${AI_DUEL_AGY_MODEL:-gemini-4-neon-high}"
+    if [[ -z "$AGY_BIN" ]]; then
       print -u2 "⚠ AI_DUEL_NEUTRAL asked for agy, but agy is not on PATH — skipped this run."
+    elif [[ "${AGY_MODEL:l}" == *claude* ]]; then
+      print -u2 "⚠ AI_DUEL_AGY_MODEL=$AGY_MODEL is a Claude model, the same family as a contestant — the agy judge is skipped this run. Pick a Gemini model (see: agy models)."
+    else
+      AGY_ON=1
     fi
   fi
 fi
@@ -207,12 +214,13 @@ grok_judge() {  # $1 = verdict prompt; stdout = the verdict text
 
 # Antigravity judge: agy is an agentic CLI, not a chat CLI, so it needs a guard that blocks
 # tools + a sandbox; macOS has no GNU timeout, so perl alarm supplies the timeout.
+# The guard is not only politeness: a headless agy run cannot ask for permission, so a
+# shell command or a file write is auto-denied and ends the turn with an empty reply.
+# --settings pins agy's Default permission mode whatever the user saved, so that a run
+# never approves an edit by itself (Auto mode can).
 agy_judge() {  # $1 = verdict prompt; stdout = the verdict text
-  local guard='You are a text-only judge: do not use any tool, do not read or write any file, do not run any command. Output the full verdict directly as plain text. '"$LANG_RULE"
-  # The model must stay pinned to the Gemini family — the agy model list includes Claude, and
-  # a judge running on Claude would be in the same family as a contestant, which breaks
-  # neutrality outright.
-  local flags=(--sandbox --model "${AI_DUEL_AGY_MODEL:-Gemini 3.1 Pro (High)}")
+  local guard='You are a text-only judge: do not use any tool, do not read or write any file, do not run any command — this is a headless run, and a shell command or a file write is auto-denied and ends your turn with no verdict delivered. Output the full verdict directly as plain text. '"$LANG_RULE"
+  local flags=(--sandbox --settings '{"agentMode":""}' --model "$AGY_MODEL")
   perl -e 'alarm shift; exec @ARGV' "${AI_DUEL_AGY_TIMEOUT:-300}" \
     "$AGY_BIN" "${flags[@]}" -p "$guard
 

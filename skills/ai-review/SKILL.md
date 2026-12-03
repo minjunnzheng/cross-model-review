@@ -17,6 +17,7 @@ Tool: `ai-review` (must be on PATH; see the package README).
 ai-review draft.md          # full: 4 lenses in parallel + rebuttal filter + revised draft
 ai-review -q draft.md       # quick: single reviewer, one pass, about a minute
 ai-review -q codex draft.md # quick with codex as the reviewer (claude is the default)
+ai-review -q agy draft.md   # quick with agy (Antigravity CLI, a Gemini model) as the reviewer
 ai-review - < draft.md      # read from stdin
 ```
 

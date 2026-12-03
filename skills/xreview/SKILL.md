@@ -7,7 +7,7 @@ description: "Cross-model review of a plan, proposal or script in one persistent
 
 **You are the author, another model family is the reviewer.** The same head checking its own work always has blind spots; only a different model family, looking at it from the outside, catches them.
 
-Tool: `xreview` (must be on PATH; see the package README). It handles every reviewer call — **do not assemble codex/grok/claude commands yourself**.
+Tool: `xreview` (must be on PATH; see the package README). It handles every reviewer call — **do not assemble codex/grok/claude/agy commands yourself**.
 
 ## When to use this workflow
 

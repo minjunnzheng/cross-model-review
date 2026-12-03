@@ -1,0 +1,31 @@
+#!/usr/bin/env zsh
+# Fake `agy … -p <prompt>` for the smoke tests: prints the single JSON object that
+# agy 1.5.20 prints in print mode with --output-format json.
+#   FAKE_AGY_MODE=pass    a reply ending in a verdict line, with a usage record
+#   FAKE_AGY_MODE=denied  what a headless run does when a tool call needs permission:
+#                         empty reply, the call listed in denied_actions, exit status 0
+#   FAKE_AGY_MODE=error   a failed run: status ERROR, the reason in .error, exit status 1
+# The prompt must arrive as the argument of -p; agy reads none from stdin.
+set -eu
+prompt=""
+while (( $# )); do
+  if [[ "$1" == "-p" ]]; then prompt="${2:-}"; shift; fi
+  shift
+done
+[[ -n "$prompt" ]] || { print -u2 "flag needs an argument: -p"; exit 2; }
+case "${FAKE_AGY_MODE:-pass}" in
+  pass)
+    print -r -- '{"conversation_id":"fake-agy-thread","status":"SUCCESS","response":"[LOCATION] fake\nVERDICT: PASS\n","duration_seconds":1.5,"num_turns":1,"usage":{"input_tokens":70,"output_tokens":9,"thinking_tokens":5,"cache_read_tokens":30,"total_tokens":79}}'
+    ;;
+  denied)
+    print -r -- '{"conversation_id":"fake-agy-thread","status":"SUCCESS","response":"","duration_seconds":1.5,"num_turns":1,"usage":{"input_tokens":70,"output_tokens":9,"thinking_tokens":5,"cache_read_tokens":0,"total_tokens":79},"denied_actions":[{"action":"command","display_name":"Bash"}]}'
+    ;;
+  error)
+    print -r -- '{"conversation_id":"","status":"ERROR","response":"","error":"fake agy failure: quota exhausted"}'
+    exit 1
+    ;;
+  *)
+    print -u2 -- "unknown FAKE_AGY_MODE: ${FAKE_AGY_MODE}"
+    exit 8
+    ;;
+esac

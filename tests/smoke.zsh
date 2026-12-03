@@ -277,4 +277,50 @@ assert_contains "$SCRATCH/ar-full.out" '^| reader | 0 / 0 / 0 (+1 unread) | — 
 assert_contains "$(ar_last)usage.tsv" $'^final\tclaude\t'
 pass "ai-review full mode per-lens calibration tally"
 
+# agy engine (Antigravity CLI): the reply is .response, the thread is .conversation_id,
+# the prompt travels as the argument of -p, a Claude model behind agy is refused, and a
+# headless tool denial or an agy error is a failed round with the reason shown.
+AGY_PROJECT="$SCRATCH/agy"
+mkdir -p "$AGY_PROJECT"
+print -r -- 'agy plan' > "$AGY_PROJECT/PLAN.md"
+agy_start() {  # agy_start <FAKE_AGY_MODE> <label> [extra xreview start args…]
+  local mode="$1" label="$2"; shift 2
+  (cd "$AGY_PROJECT" && env PATH="$FAKEBIN:$PATH" XREVIEW_AUTHOR=claude FAKE_AGY_MODE="$mode" \
+    "$ROOT/bin/xreview" start --label "$label" --reviewer agy "$@" PLAN.md)
+}
+agy_start pass ok > "$SCRATCH/agy.out" 2> "$SCRATCH/agy.err" || fail "xreview --reviewer agy failed: $(cat "$SCRATCH/agy.err")"
+AGY_SESSION="$(only_session "$AGY_PROJECT")"
+grep -qx 'reviewer=agy' "$AGY_SESSION/meta" || fail "agy engine not pinned into the session"
+grep -qx 'thread=fake-agy-thread' "$AGY_SESSION/meta" || fail "agy conversation id not captured as the thread"
+grep -qx 'model=gemini-4-neon-high' "$AGY_SESSION/meta" || fail "agy default model not recorded"
+grep -qx 'verdict=PASS' "$AGY_SESSION/meta" || fail "agy verdict not parsed"
+assert_contains "$SCRATCH/agy.err" 'tokens in=70 cached=30 out=9'
+(cd "$AGY_PROJECT" && env PATH="$FAKEBIN:$PATH" XREVIEW_AUTHOR=claude FAKE_AGY_MODE=pass \
+  "$ROOT/bin/xreview" round --session "$AGY_SESSION" "argued back" > /dev/null 2> "$SCRATCH/agy-r2.err") \
+  || fail "xreview round on an agy session failed: $(cat "$SCRATCH/agy-r2.err")"
+grep -qx 'rounds=2' "$AGY_SESSION/meta" || fail "agy round 2 not recorded"
+expect_fail agy_start pass claude-model -m claude-opus-5-5-high 2> "$SCRATCH/agy-claude.err"
+assert_contains "$SCRATCH/agy-claude.err" 'agy reviews as the Gemini family'
+expect_fail agy_start denied denied > /dev/null 2> "$SCRATCH/agy-denied.err"
+assert_contains "$SCRATCH/agy-denied.err" 'Could not parse reviewer output'
+assert_contains "$AGY_PROJECT"/.xreview/*-denied/meta 'state=failed'
+expect_fail agy_start error error > /dev/null 2> "$SCRATCH/agy-error.err"
+assert_contains "$SCRATCH/agy-error.err" 'fake agy failure: quota exhausted'
+# A prompt too large for one argv string is handed over as a file path instead.
+python3 -c 'import sys; sys.stdout.write("big plan line\n" * 9000)' > "$AGY_PROJECT/BIG.md"
+(cd "$AGY_PROJECT" && env PATH="$FAKEBIN:$PATH" XREVIEW_AUTHOR=claude FAKE_AGY_MODE=pass \
+  "$ROOT/bin/xreview" start --label big --reviewer agy BIG.md > /dev/null 2> "$SCRATCH/agy-big.err") \
+  || fail "xreview --reviewer agy failed on a large plan: $(cat "$SCRATCH/agy-big.err")"
+pass "agy reviewer engine"
+
+# ai-review -q agy: same quick path, usage row taken from agy's own usage record.
+ar_run -q agy draft.md > "$SCRATCH/ar-agy.out" 2>&1 || fail "ai-review -q agy failed: $(cat "$SCRATCH/ar-agy.out")"
+assert_contains "$(ar_last)usage.tsv" $'^review\tagy\t70\t0\t30\t9\t5\t'
+assert_contains "$(ar_last)final.md" 'VERDICT: PASS'
+FAKE_AGY_MODE=denied expect_fail ar_run -q agy draft.md > "$SCRATCH/ar-agy-denied.out" 2>&1
+assert_contains "$SCRATCH/ar-agy-denied.out" 'agy: \[review\] tool call auto-denied in headless mode: command'
+FAKE_AGY_MODE=error expect_fail ar_run -q agy draft.md > "$SCRATCH/ar-agy-error.out" 2>&1
+assert_contains "$SCRATCH/ar-agy-error.out" 'agy: \[review\] fake agy failure: quota exhausted'
+pass "ai-review quick mode with agy"
+
 print "PASS: all smoke tests"

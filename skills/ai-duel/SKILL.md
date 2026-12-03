@@ -52,7 +52,9 @@ models each answering something they imagined.
    `grok,agy`). It deliberately does not auto-enable on PATH detection: which
    provider receives the full text of the question has to be a decision the user
    stated out loud, not something that happens silently because a CLI happens to
-   be installed.
+   be installed. The agy judge runs on a Gemini model (`AI_DUEL_AGY_MODEL`,
+   default `gemini-4-neon-high`); a Claude model there is refused, because it
+   would be a contestant's family judging.
 
 Output language follows `AI_LANG` (or `AI_DUEL_LANG`), English by default.
 

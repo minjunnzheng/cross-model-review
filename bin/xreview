@@ -24,8 +24,9 @@
 #   Usage:
 #     xreview start [--label NAME] [--reviewer ENGINE[:MODEL]] [-m MODEL] [-i IMAGE]... plan.md
 #                                                        # open the review (round 1); -i may repeat
-#                                                        # ENGINE: codex | claude | grok — pinned into the session
-#                                                        # e.g. --reviewer grok:grok-4.6, --reviewer claude:opus
+#                                                        # ENGINE: codex | claude | grok | agy — pinned into the session
+#                                                        # e.g. --reviewer grok:grok-4.6, --reviewer claude:opus,
+#                                                        #      --reviewer agy:gemini-4-neon-xhigh
 #     xreview start -                                    # read the material under review from stdin
 #     xreview round --session DIR "fixed A and B; pushing back on C, because..."
 #                                                        # send the author reply, go to the next round
@@ -36,12 +37,14 @@
 #     xreview check plan.md                              # marker at end of file -> exit 0 (for the stop hook)
 #
 #   Environment variables:
-#     XREVIEW_REVIEWER      reviewer engine: codex | claude | grok (--reviewer on start overrides;
-#                           default: claude when running inside a Codex sandbox, else codex)
-#     XREVIEW_AUTHOR        explicit author family: codex | claude | grok (overrides detection)
+#     XREVIEW_REVIEWER      reviewer engine: codex | claude | grok | agy (--reviewer on start
+#                           overrides; default: claude when running inside a Codex sandbox, else codex)
+#     XREVIEW_AUTHOR        explicit author family: codex | claude | grok | agy (overrides detection)
 #     XREVIEW_CODEX_MODEL   reviewer model when the reviewer is codex (default: codex's own)
 #     XREVIEW_CLAUDE_MODEL  reviewer model when the reviewer is claude (default: opus)
 #     XREVIEW_GROK_MODEL    reviewer model when the reviewer is grok (default: grok-4.7)
+#     XREVIEW_AGY_MODEL     reviewer model when the reviewer is agy, the Antigravity CLI
+#                           (default: gemini-4-neon-high; Gemini models only — see `agy models`)
 #     XREVIEW_TIMEOUT       per-round timeout in seconds (default 900)
 #     XREVIEW_SESSION       session directory to use instead of --session
 #     XREVIEW_LANG          language the reviewer answers in (falls back to AI_LANG; default en)
@@ -87,12 +90,14 @@ esac
 # Every valid author/reviewer family. Adding an engine = its name here, a
 # parse_reply_<name> parser, and an engine_start_<name> / engine_resume_<name>
 # pair in the engine registry below (plus a model default in eff_model).
-ENGINES=(codex claude grok)
+ENGINES=(codex claude grok agy)
 
 # These variables only exist in a shell the agent itself started, so they identify the
 # author's family: CODEX_SANDBOX / CODEX_THREAD_ID = codex, GROK_AGENT = grok,
 # CLAUDECODE = claude. The reviewer must be a different family — otherwise the whole
 # exercise degrades into one model marking its own homework.
+# agy (Antigravity, the Gemini family) has no such variable that was verified, so an agy
+# author has to say so with XREVIEW_AUTHOR=agy.
 AUTHOR="${XREVIEW_AUTHOR:-}"
 if [[ -z "$AUTHOR" ]]; then
   if   [[ -n "${CODEX_SANDBOX:-}${CODEX_THREAD_ID:-}" ]]; then AUTHOR=codex
@@ -120,7 +125,7 @@ assert_reviewer_usable() {   # assert_reviewer_usable <engine>
     die "The author is $AUTHOR, so $1 cannot be the reviewer — that is self-review, which is what this tool exists to prevent. Pick another engine (XREVIEW_REVIEWER=…), or set XREVIEW_ALLOW_SELF=1 if you really mean it."
   fi
   command -v "$1" > /dev/null 2>&1 \
-    || die "Reviewer CLI not found: $1 — install it, or pick an installed engine with XREVIEW_REVIEWER=codex|claude|grok"
+    || die "Reviewer CLI not found: $1 — install it, or pick an installed engine with XREVIEW_REVIEWER=${(j:|:)ENGINES}"
 }
 
 # ── Reviewer charter: round 1 (raise the findings) ────────────────
@@ -255,6 +260,40 @@ u = obj.get("usage") or {}
 if u:
     print("tokens in=%s cached=%s out=%s" % (u.get("input_tokens"),
           u.get("cache_read_input_tokens"), u.get("output_tokens")), file=sys.stderr)
+PY
+}
+
+# agy -p --output-format json returns a single object; the reply is .response and the
+# thread id is .conversation_id (verified against agy 1.5.20, Dec 2026). A failed run still
+# prints an object, with status ERROR and the reason in .error. A tool call the headless run
+# could not get permission for ends the turn early and is listed in .denied_actions — an
+# empty reply with that list is a denied tool call, not a reviewer with nothing to say.
+parse_reply_agy() {
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+src, out = sys.argv[1], sys.argv[2]
+raw = open(src, encoding="utf-8").read().strip()
+try:
+    obj = json.loads(raw)
+except Exception:
+    sys.exit("xreview: could not parse the agy output")
+if not isinstance(obj, dict):
+    sys.exit("xreview: could not parse the agy output")
+if obj.get("status") == "ERROR":
+    sys.exit("xreview: agy reported an error: %s" % (obj.get("error") or "(no reason given)"))
+text = obj.get("response") or ""
+denied = [d.get("action", "?") for d in obj.get("denied_actions") or [] if isinstance(d, dict)]
+if denied:
+    print("agy: tool call(s) auto-denied in headless mode: %s" % ", ".join(denied), file=sys.stderr)
+    if not text.strip():
+        sys.exit("xreview: agy ended its turn on a denied tool call (%s) and delivered no review"
+                 % ", ".join(denied))
+open(out, "w", encoding="utf-8").write(text.rstrip() + "\n")
+print(obj.get("conversation_id", ""))
+u = obj.get("usage") or {}
+if u:
+    print("tokens in=%s cached=%s out=%s" % (u.get("input_tokens"),
+          u.get("cache_read_tokens"), u.get("output_tokens")), file=sys.stderr)
 PY
 }
 
@@ -455,6 +494,8 @@ eff_model() {
       m="${XREVIEW_CLAUDE_MODEL:-opus}"
     elif [[ "$REVIEWER" == grok ]]; then
       m="${XREVIEW_GROK_MODEL:-grok-4.7}"
+    elif [[ "$REVIEWER" == agy ]]; then
+      m="${XREVIEW_AGY_MODEL:-gemini-4-neon-high}"
     else
       m="$(grep -m1 '^model[[:space:]]*=' "${CODEX_HOME:-$HOME/.codex}/config.toml" 2>/dev/null \
            | sed -e 's/^[^=]*=[[:space:]]*//' -e 's/"//g' -e "s/'//g" || true)"
@@ -466,7 +507,8 @@ eff_model() {
 # ── Engine registry ───────────────────────────────────────────────
 # One start/resume arg-builder pair per engine; each sets CALL=(argv…). The caller
 # feeds the prompt on stdin ($PROMPT_FILE holds its path for engines that want a
-# file instead) and captures raw-rN.jsonl / err-rN.txt under the wall-clock cap.
+# file instead; an engine that must not get the prompt on stdin sets CALL_STDIN)
+# and captures raw-rN.jsonl / err-rN.txt under the wall-clock cap.
 # Contract:
 #   engine_start_<name>  <effmodel> <raw-model> <img…>
 #   engine_resume_<name> <effmodel> <thread> <start-cwd> <img…>
@@ -529,10 +571,51 @@ engine_resume_grok() {
   return 0   # an empty scwd must not fail the function under set -e
 }
 
+# agy takes the prompt only as the argument of -p: no stdin, no prompt-file flag. One
+# argv string is capped at 128 KiB on Linux, so a prompt near that size is not passed
+# inline — the reviewer is pointed at the prompt file and reads it with its own tool.
+#
+# The guard in front matters more than it looks. A headless agy run cannot ask for
+# permission, so a shell command or a file write is auto-denied and the turn ends on
+# the spot with an empty reply. Telling the reviewer up front that it only has file
+# reading is what keeps a round from dying that way.
+AGY_GUARD='Tool limits for this run: you can read and search files, and nothing else. Do not run shell commands and do not write or edit files — this is a headless run, such a call is auto-denied and ends your turn at once with no review delivered. Deliver the whole review as your reply text.'
+agy_prompt() {
+  if (( $(wc -c < "$PROMPT_FILE") > 100000 )); then
+    print -r -- "$AGY_GUARD
+
+Your full instructions and the material under review are in this file: $PROMPT_FILE
+Read that file in full now and follow it exactly."
+  else
+    print -r -- "$AGY_GUARD
+"
+    cat "$PROMPT_FILE"
+  fi
+}
+
+# --settings '{"agentMode":""}' pins this run to agy's Default permission mode whatever
+# the user saved: under Auto mode a headless run may approve edits by itself, under
+# Default every write and every command needs a permission that headless mode denies —
+# which is the read-only reviewer this tool wants. --sandbox adds the terminal sandbox.
+engine_start_agy() {
+  local eff="$1"; shift 2
+  CALL_STDIN=/dev/null
+  CALL=(agy --output-format json --sandbox --settings '{"agentMode":""}' --model "$eff"
+        -p "$(agy_prompt)")
+}
+
+engine_resume_agy() {
+  local eff="$1" thread="$2"; shift 3
+  # agy keeps conversations per account, not per directory, so resume works from any cwd.
+  CALL_STDIN=/dev/null
+  CALL=(agy --output-format json --sandbox --settings '{"agentMode":""}' --model "$eff"
+        --conversation "$thread" -p "$(agy_prompt)")
+}
+
 run_reviewer() {   # run_reviewer <sdir> <round> <errmsg-prefix>; expects CALL and PROMPT_FILE set
   local sdir="$1" round="$2" prefix="$3"
   if ! perl -e 'alarm shift; exec @ARGV' "$TO" "${CALL[@]}" \
-      < "$PROMPT_FILE" > "$sdir/raw-r$round.jsonl" 2> "$sdir/err-r$round.txt"; then
+      < "${CALL_STDIN:-$PROMPT_FILE}" > "$sdir/raw-r$round.jsonl" 2> "$sdir/err-r$round.txt"; then
     backend_failed "$sdir" "$round" "$prefix failed or timed out"
   fi
 }
@@ -613,6 +696,11 @@ start)
   case "$REVIEWER" in
     claude) MODEL="${MODEL_CLI:-${MODEL_SPEC:-${XREVIEW_CLAUDE_MODEL:-}}}" ;;
     grok)   MODEL="${MODEL_CLI:-${MODEL_SPEC:-${XREVIEW_GROK_MODEL:-}}}" ;;
+    agy)    MODEL="${MODEL_CLI:-${MODEL_SPEC:-${XREVIEW_AGY_MODEL:-}}}"
+            # agy also serves Claude models. As a reviewer engine it stands for the Gemini
+            # family: a Claude model behind it would be a second Claude reviewing in disguise.
+            [[ "${MODEL:l}" != *claude* ]] \
+              || die "agy reviews as the Gemini family; $MODEL is a Claude model. Pick a Gemini model (see: agy models), or use --reviewer claude." ;;
     *)      MODEL="${MODEL_CLI:-${MODEL_SPEC:-${XREVIEW_CODEX_MODEL:-}}}" ;;
   esac
   TARGET="${1:-}"; [[ -n "$TARGET" ]] || usage
