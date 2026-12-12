@@ -46,6 +46,8 @@
 #     XREVIEW_AGY_MODEL     reviewer model when the reviewer is agy, the Antigravity CLI
 #                           (default: gemini-4-neon-high; Gemini models only — see `agy models`)
 #     XREVIEW_TIMEOUT       per-round timeout in seconds (default 900)
+#     XREVIEW_GROK_MAX_TURNS tool-turn cap for the grok reviewer (default 30; a plan that needs
+#                           many file checks can exhaust 30 turns without a verdict)
 #     XREVIEW_SESSION       session directory to use instead of --session
 #     XREVIEW_LANG          language the reviewer answers in (falls back to AI_LANG; default en)
 #     XREVIEW_ALLOW_SELF    set to 1 to allow the author's own family to review (off by default)
@@ -557,14 +559,14 @@ engine_start_grok() {
   # --cwd pins the session store so `round` finds the thread from any directory.
   CALL=(grok --prompt-file "$PROMPT_FILE" -m "$eff" --cwd "$PWD"
         --output-format json --sandbox read-only --always-approve
-        --disallowed-tools "write,edit,web_search,web_fetch" --max-turns 30)
+        --disallowed-tools "write,edit,web_search,web_fetch" --max-turns "${XREVIEW_GROK_MAX_TURNS:-30}")
 }
 
 engine_resume_grok() {
   local eff="$1" thread="$2" scwd="$3"; shift 3
   CALL=(grok --resume "$thread" --prompt-file "$PROMPT_FILE"
         --output-format json --sandbox read-only --always-approve
-        --disallowed-tools "write,edit,web_search,web_fetch" --max-turns 30)
+        --disallowed-tools "write,edit,web_search,web_fetch" --max-turns "${XREVIEW_GROK_MAX_TURNS:-30}")
   # grok stores sessions per working directory, so resume has to happen in the directory
   # start ran in — otherwise the thread is invisible and every earlier round is lost.
   [[ -n "$scwd" ]] && CALL+=(--cwd "$scwd")
