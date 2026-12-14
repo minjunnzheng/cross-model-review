@@ -381,15 +381,22 @@ panel_ask() {   # panel_ask <engine> <out.md> <prompt> [answer|judge]
       capped codex "${f[@]}" -o "$out" "$p" > /dev/null 2> "$err" || true ;;
     grok)
       print -r -- "$p" > "$pf"
-      # A real four-model run (2026-12-14) lost the grok judge to "max turns reached": it spent
-      # all 8 turns testing claims in the sandbox and never wrote the verdict. So the panel cap
-      # is 30 for both roles (AI_DUEL_GROK_MAX_TURNS), and a judge is told to stop testing in
-      # time, because a run that ends without the verdict is thrown away.
+      # Real panel runs (2026-12-14) lost the grok judge three ways while it tested claims in
+      # the sandbox shell: "max turns reached" at a cap of 8, a run that ended after its
+      # opening line, and the wall-clock cap hitting while the verdict was still streaming.
+      # So a grok judge in a panel gets read-only file tools and no shell (--tools is an
+      # allowlist), and says "reasoning only" where it could not test. A grok contestant
+      # keeps the shell. The turn cap is 30 for both (AI_DUEL_GROK_MAX_TURNS).
       local rules="$LANG_RULE"
-      [[ "$role" == judge ]] && rules+=" Your tool turns are limited: run at most a few short checks, then write the complete verdict. A run that ends before the verdict table and the five summary headings are written is discarded."
       f=(--prompt-file "$pf" --max-turns "${AI_DUEL_GROK_MAX_TURNS:-30}"
-         --sandbox read-only --output-format plain --always-approve
-         --disallowed-tools "write,edit,web_search,web_fetch" --rules "$rules")
+         --sandbox read-only --output-format plain --always-approve --rules "$rules")
+      if [[ "$role" == judge ]]; then
+        rules+=" You have no shell in this run: judge from the answers as written, and give the evidence level \"reasoning only\" to anything you could not test."
+        f[-1]="$rules"
+        f+=(--tools "read_file,grep,list_dir")
+      else
+        f+=(--disallowed-tools "write,edit,web_search,web_fetch")
+      fi
       [[ -n "$m" ]] && f+=(-m "$m")
       capped "${PBIN[grok]}" "${f[@]}" > "$out" 2> "$err" || true ;;
     agy)
