@@ -11,6 +11,9 @@
 #        ai-review -q codex draft.md # quick, with codex as the single reviewer
 #        ai-review -q agy draft.md   # quick, with agy (Antigravity, a Gemini model) as the reviewer
 #        ai-review - < draft.md      # read from stdin
+#        ai-review --models claude,codex,grok draft.md
+#                                    # panel: the four lenses go round-robin over the named
+#                                    # engines, every engine is one checker, the first one edits
 #   Every run writes usage.tsv in its run directory: the token counts each model
 #   CLI itself reported for each call (see "Token accounting" below).
 set -euo pipefail
@@ -21,13 +24,24 @@ usage() {
   print -u2 "       ai-review -q codex draft.md # quick with codex as the reviewer (-q claude is the default)"
   print -u2 "       ai-review -q agy draft.md   # quick with agy (Antigravity CLI, a Gemini model) as the reviewer"
   print -u2 "       ai-review - < draft.md      # read from stdin"
+  print -u2 "       ai-review --models claude,codex,grok draft.md"
+  print -u2 "                                   # panel: 2–4 engines ENGINE[:MODEL] (claude|codex|grok|agy, each once);"
+  print -u2 "                                   # lenses round-robin in the order logic, fact, style, reader; one checker"
+  print -u2 "                                   # per engine (A, B, C, D); the first engine is the editor"
   print -u2 "Models: AI_REVIEW_CLAUDE_MODEL (default opus), AI_REVIEW_CODEX_MODEL (default: codex's own default),"
-  print -u2 "        AI_REVIEW_AGY_MODEL (default gemini-4-neon-high)"
-  print -u2 "Env:    AI_REVIEW_LANG / AI_LANG (reply language, default en), AI_REVIEW_VAULT, AI_REVIEW_CONTEXT_FILE"
+  print -u2 "        AI_REVIEW_AGY_MODEL (default gemini-4-neon-high), AI_REVIEW_GROK_MODEL (default grok-4.7)"
+  print -u2 "Env:    AI_REVIEW_LANG / AI_LANG (reply language, default en), AI_REVIEW_VAULT, AI_REVIEW_CONTEXT_FILE,"
+  print -u2 "        AI_REVIEW_MODELS (panel roster, same syntax as --models; the flag wins — off unless set)"
   print -u2 "Output: <run dir>/usage.tsv lists the tokens each CLI reported for each call"
 }
 
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then usage; exit 0; fi
+# --models LIST / --models=LIST: an explicit panel roster (see "Panel" below).
+MODELS_SPEC=""; MODELS_FLAG=0
+case "${1:-}" in
+  --models)   MODELS_FLAG=1; MODELS_SPEC="${2:-}"; if (( $# >= 2 )); then shift 2; else shift; fi ;;
+  --models=*) MODELS_FLAG=1; MODELS_SPEC="${1#--models=}"; shift ;;
+esac
 QUICK=0
 QMODEL=claude
 if [[ "${1:-}" == "-q" || "${1:-}" == "--quick" ]]; then
@@ -37,7 +51,13 @@ if [[ "${1:-}" == "-q" || "${1:-}" == "--quick" ]]; then
   # agy is only ever used when it is named here: the full run stays claude + codex, so the
   # draft never goes to a third provider unless the caller asked for that out loud.
   if [[ "${1:-}" == "claude" || "${1:-}" == "codex" || "${1:-}" == "agy" ]]; then QMODEL="$1"; shift; fi
+  [[ "${1:-}" != --models* ]] || MODELS_FLAG=1
+  (( ! MODELS_FLAG )) || { print -u2 "✗ -q runs a single reviewer; --models does not apply to it"; exit 1; }
 fi
+if (( MODELS_FLAG )); then
+  [[ -n "$MODELS_SPEC" ]] || { print -u2 "✗ --models needs ENGINE[:MODEL],ENGINE[:MODEL]… (engines: claude codex grok agy)"; exit 1; }
+fi
+(( MODELS_FLAG || QUICK )) || MODELS_SPEC="${AI_REVIEW_MODELS:-}"
 
 # ── Output language ──────────────────────────────────────────────
 # The reviewer/judge models answer in this language. English by default.
@@ -62,10 +82,56 @@ fi
 
 command -v perl > /dev/null 2>&1 || { print -u2 "✗ Required CLI not found: perl"; exit 1; }
 command -v jq > /dev/null 2>&1 || { print -u2 "✗ Required CLI not found: jq (needed to read the CLIs' JSON output and token usage)"; exit 1; }
-if (( ! QUICK )) || [[ "$QMODEL" == "claude" ]]; then
+
+# ── Panel roster (opt-in) ────────────────────────────────────────
+# Only an explicit --models / AI_REVIEW_MODELS forms a panel: the draft goes to exactly the
+# providers named there, never to whichever CLIs happen to be on PATH. Every named CLI has
+# to be present before any model is called — a smaller panel than the one asked for is
+# not run silently.
+PANEL=0
+ROSTER_E=(); ROSTER_M=()
+GROK_BIN="$(command -v grok 2>/dev/null || true)"
+[[ -z "$GROK_BIN" && -x "$HOME/.grok/bin/grok" ]] && GROK_BIN="$HOME/.grok/bin/grok"
+if [[ -n "$MODELS_SPEC" ]]; then
+  PANEL=1
+  for _item in "${(@s:,:)MODELS_SPEC}"; do
+    _item="${_item//[[:space:]]/}"
+    [[ -n "$_item" ]] || { print -u2 "✗ --models has an empty entry (got: $MODELS_SPEC)"; exit 1; }
+    _e="${_item%%:*}"; _m=""; [[ "$_item" == *:* ]] && _m="${_item#*:}"
+    [[ "$_e" == (claude|codex|grok|agy) ]] \
+      || { print -u2 "✗ --models entries must be ENGINE[:MODEL] with ENGINE one of: claude codex grok agy (got: $_item)"; exit 1; }
+    (( ${ROSTER_E[(Ie)$_e]} == 0 )) \
+      || { print -u2 "✗ --models names $_e more than once; each engine may take part at most once (got: $MODELS_SPEC)"; exit 1; }
+    ROSTER_E+=("$_e"); ROSTER_M+=("$_m")
+  done
+  (( ${#ROSTER_E} >= 2 )) \
+    || { print -u2 "✗ --models needs at least two engines (got: $MODELS_SPEC); for one reviewer use -q"; exit 1; }
+  for _e in "${ROSTER_E[@]}"; do
+    if [[ "$_e" == grok ]]; then
+      [[ -n "$GROK_BIN" ]] || { print -u2 "✗ Required CLI not found: grok (looked on PATH and in ~/.grok/bin)"; exit 1; }
+    else
+      command -v "$_e" > /dev/null 2>&1 || { print -u2 "✗ Required CLI not found: $_e"; exit 1; }
+    fi
+  done
+  for _i in {1..${#ROSTER_E}}; do
+    case "${ROSTER_E[_i]}" in
+      claude) [[ -n "${ROSTER_M[_i]}" ]] && AI_REVIEW_CLAUDE_MODEL="${ROSTER_M[_i]}" ;;
+      codex)  [[ -n "${ROSTER_M[_i]}" ]] && AI_REVIEW_CODEX_MODEL="${ROSTER_M[_i]}" ;;
+      grok)   [[ -n "${ROSTER_M[_i]}" ]] && AI_REVIEW_GROK_MODEL="${ROSTER_M[_i]}" ;;
+      agy)    [[ -n "${ROSTER_M[_i]}" ]] && AI_REVIEW_AGY_MODEL="${ROSTER_M[_i]}"
+              # Claude behind agy would be a second Claude in disguise, not a Gemini reviewer.
+              [[ "${${AI_REVIEW_AGY_MODEL:-gemini-4-neon-high}:l}" != *claude* ]] \
+                || { print -u2 "✗ agy takes part as the Gemini family; ${AI_REVIEW_AGY_MODEL} is a Claude model. Pick a Gemini model (see: agy models), or name claude itself."; exit 1; } ;;
+    esac
+  done
+fi
+
+if (( PANEL )); then
+  :   # the CLIs were checked against the roster above
+elif (( ! QUICK )) || [[ "$QMODEL" == "claude" ]]; then
   command -v claude > /dev/null 2>&1 || { print -u2 "✗ Required CLI not found: claude"; exit 1; }
 fi
-if (( ! QUICK )) || [[ "$QMODEL" == "codex" ]]; then
+if (( ! PANEL )) && { (( ! QUICK )) || [[ "$QMODEL" == "codex" ]]; }; then
   command -v codex > /dev/null 2>&1 || { print -u2 "✗ Required CLI not found: codex"; exit 1; }
 fi
 if (( QUICK )) && [[ "$QMODEL" == "agy" ]]; then
@@ -90,6 +156,11 @@ AGY_FLAGS=(--output-format json --sandbox --settings '{"agentMode":""}' --model 
 # A headless agy run cannot ask for permission: a shell command or a file write is
 # auto-denied and ends the turn with an empty reply. Say so before the charter.
 AGY_GUARD='Tool limits for this run: you can read and search files, and nothing else. Do not run shell commands and do not write or edit files — this is a headless run, such a call is auto-denied and ends your turn at once with no review delivered. Deliver the whole review as your reply text.'
+# grok (panel only): read-only sandbox, writes and web tools removed, --always-approve so a
+# headless run never waits on a permission prompt — the same guard xreview uses for it.
+GROK_MODEL="${AI_REVIEW_GROK_MODEL:-grok-4.7}"
+GROK_FLAGS=(-m "$GROK_MODEL" --output-format json --sandbox read-only --always-approve
+            --disallowed-tools "write,edit,web_search,web_fetch" --max-turns 30)
 
 # ── Wall-clock cap on every model call ────────────────────────────────────────
 # Without one, a single hung CLI call blocks the entire run indefinitely: no
@@ -176,10 +247,32 @@ $2" < /dev/null > "$OUT/$1.json" 2>> "$OUT/agy-stderr.log" || true
       "$OUT/$1.json" >> "$USAGE" 2> /dev/null || usage_gap "$1" agy "$s"
 }
 
-# Print the failure reasons run_codex / run_agy copied into codex.err / agy.err, if any.
+# grok -p --output-format json prints one object: the reply in .text, the usage in .usage
+# (input_tokens without the cache, cache_creation_input_tokens, cache_read_input_tokens,
+# output_tokens, reasoning_tokens — the shape xreview's parse_reply_grok reads; whether
+# grok counts reasoning inside output_tokens is not documented, the column is copied as
+# reported). The prompt goes in as a file, so its size is not limited by one argv string.
+run_grok() {  # $1 = call name, $2 = prompt
+  local t0=$SECONDS
+  print -r -- "$2" > "$OUT/$1.prompt"
+  capped "$GROK_BIN" --prompt-file "$OUT/$1.prompt" "${GROK_FLAGS[@]}" < /dev/null > "$OUT/$1.json" 2> "$OUT/$1.grok-stderr" || true
+  jq -r '(.text // "") | select(length > 0)' "$OUT/$1.json" > "$OUT/$1.md" 2> /dev/null || : > "$OUT/$1.md"
+  if [[ ! -s "$OUT/$1.md" ]]; then
+    { jq -r '(.error.message? // .error? // .message? // empty) | tostring' "$OUT/$1.json" 2> /dev/null
+      grep -v '^[[:space:]]*$' "$OUT/$1.grok-stderr" 2> /dev/null; } | tail -1 | sed "s/^/[$1] /" >> "$OUT/grok.err"
+  fi
+  local s=$(( SECONDS - t0 ))
+  jq -er --arg c "$1" --arg s "$s" '.usage
+      | [$c, "grok", .input_tokens, (.cache_creation_input_tokens // 0), (.cache_read_input_tokens // 0),
+         .output_tokens, (.reasoning_tokens // 0), $s]
+      | if .[2] == null or .[5] == null then error("no usage") else map(tostring) | join("\t") end' \
+      "$OUT/$1.json" >> "$USAGE" 2> /dev/null || usage_gap "$1" grok "$s"
+}
+
+# Print the failure reasons run_codex / run_agy / run_grok copied into <engine>.err, if any.
 codex_reasons() {
   local e
-  for e in codex agy; do
+  for e in codex agy grok; do
     grep -h '^\[' "$OUT/$e.err" 2> /dev/null | sed "s/^/  $e: /" >&2 || true
   done
 }
@@ -203,10 +296,11 @@ usage_report() {
 # "rejected" run after run is the one whose prompt needs work; the totals alone
 # cannot show which lens that is. Rows the script cannot read (no lens or no
 # result word) are counted as "unread" rather than dropped.
+CHECK_TAGS=(A:verify-a B:verify-b)   # a panel has one checker per engine: A, B, C, D
 lens_tally() {
   local f tag
   print -r -- $'checker\tlens\tupheld\toverstated\trejected\tunread' > "$OUT/lens-tally.tsv"
-  for tag in A:verify-a B:verify-b; do
+  for tag in "${CHECK_TAGS[@]}"; do
     f="$OUT/${tag#*:}.md"
     checker_ok "$f" || continue
     awk -F'|' -v ck="${tag%%:*}" '
@@ -311,12 +405,25 @@ else
 
 # ── Round 1: four reviewers in parallel, one aspect each, alternating between
 #    the two model families ──────────────────────────────────────────────────
+if (( PANEL )); then
+  # The lenses go round-robin over the roster in this order, so with claude,codex the
+  # assignment is the same as the default run; the first engine also edits (Round 3).
+  LENS_ENG=()
+  for _i in 1 2 3 4; do LENS_ENG+=("${ROSTER_E[$(( (_i - 1) % ${#ROSTER_E} + 1 ))]}"); done
+  echo "▶ Round 1: four reviewers in parallel (anonymous submission, praise banned; logic=${LENS_ENG[1]}, fact=${LENS_ENG[2]}, style=${LENS_ENG[3]}, reader=${LENS_ENG[4]})…"
+  "run_${LENS_ENG[1]}" critic-logic  "$(mk_prompt "$L_LOGIC")"  &
+  "run_${LENS_ENG[2]}" critic-fact   "$(mk_prompt "$L_FACT")"   &
+  "run_${LENS_ENG[3]}" critic-style  "$(mk_prompt "$L_STYLE")"  &
+  "run_${LENS_ENG[4]}" critic-reader "$(mk_prompt "$L_READER")" &
+  wait
+else
 echo "▶ Round 1: four reviewers in parallel (anonymous submission, praise banned)…"
 run_claude critic-logic  "$(mk_prompt "$L_LOGIC")"  &
 run_codex  critic-fact   "$(mk_prompt "$L_FACT")"   &
 run_claude critic-style  "$(mk_prompt "$L_STYLE")"  &
 run_codex  critic-reader "$(mk_prompt "$L_READER")" &
 wait
+fi
 
 # Decide which lenses actually delivered a review.
 #
@@ -358,7 +465,11 @@ grep -hE '^(裁決|VERDICT)' "$OUT"/critic-*.md 2>/dev/null | sed 's/^/|VERDICT|
 
 # ── Round 2: the double rebuttal round — every finding is checked point by
 #    point, filtering out the fabricated and the overstated ─────────────────
+if (( PANEL )); then
+  echo "▶ Round 2: ${#ROSTER_E} checkers (one per engine) calibrate the findings point by point (filtering fabricated/overstated ones)…"
+else
 echo "▶ Round 2: two checkers calibrate the findings point by point (filtering fabricated/overstated ones)…"
+fi
 REFUTE_PROMPT="Reviewers sometimes overstate or fabricate problems in order to look rigorous (especially when they have been told they MUST find something wrong).
 Below are an anonymous article and the findings of several reviewers. Check each finding against the original text, point by point, and decide whether it really holds.
 Output a table: | # | lens | finding in brief (≤20 words) | result | reason |
@@ -379,25 +490,78 @@ $TEXT
 [REVIEWER FINDINGS]
 $ALL_CRIT"
 
+if (( PANEL )); then
+  CHECK_TAGS=()
+  for _i in {1..${#ROSTER_E}}; do
+    _t="${${:-ABCD}[_i]}"
+    CHECK_TAGS+=("$_t:verify-${_t:l}")
+    "run_${ROSTER_E[_i]}" "verify-${_t:l}" "$REFUTE_PROMPT" &
+  done
+  wait
+else
 run_claude verify-a "$REFUTE_PROMPT" &
 run_codex  verify-b "$REFUTE_PROMPT" &
 wait
+fi
 
 # Same failure mode as the lenses: a checker that timed out or ran out of quota
 # leaves a file that is non-empty but contains only an error. Handing that to the
 # editor as a "calibration" would let CLI wreckage decide which findings survive.
 # A real calibration marks findings upheld / overstated / rejected, so require it.
 checker_ok() { [[ -s "$1" ]] && grep -qiE 'upheld|overstated|rejected|成立|誇大|不成立' "$1" 2>/dev/null }
+if (( PANEL )); then
+  CAL_ALL=""; CK_LOST=0
+  for _i in {1..${#CHECK_TAGS}}; do
+    _t="${CHECK_TAGS[_i]%%:*}"; _f="$OUT/${CHECK_TAGS[_i]#*:}.md"
+    if checker_ok "$_f"; then
+      CAL_ALL+="
+[CHECKER $_t CALIBRATION (${ROSTER_E[_i]})]
+$(cat "$_f")
+"
+    else
+      CAL_ALL+="
+[CHECKER $_t CALIBRATION (${ROSTER_E[_i]})]
+(checker $_t produced no usable calibration — it does not count towards any decision below)
+"
+      print -u2 "⚠ Checker $_t (${ROSTER_E[_i]}) produced no usable calibration (timeout, quota, or CLI failure)."
+      (( ++CK_LOST ))
+    fi
+  done
+  (( CK_LOST == 0 )) || codex_reasons
+else
 CAL_A="$(checker_ok "$OUT/verify-a.md" && cat "$OUT/verify-a.md" || print -r -- '(checker A produced no usable calibration — treat every finding as unverified)')"
 CAL_B="$(checker_ok "$OUT/verify-b.md" && cat "$OUT/verify-b.md" || print -r -- '(checker B produced no usable calibration — treat every finding as unverified)')"
 checker_ok "$OUT/verify-a.md" || print -u2 "⚠ Checker A produced no usable calibration (timeout, quota, or CLI failure)."
 checker_ok "$OUT/verify-b.md" || { print -u2 "⚠ Checker B produced no usable calibration (timeout, quota, or CLI failure)."; codex_reasons; }
+fi
 # Count right after the checkers, so the tally exists even if the editor fails.
 lens_tally
 
 # ── Round 3: the editor synthesises — only findings that survived checking are
 #    kept, and a revised version is produced ────────────────────────────────
 echo "▶ Round 3: editor synthesis + revised version…"
+if (( PANEL )); then
+"run_${ROSTER_E[1]}" final "You are the editor. You have: the original anonymous article, findings from four reviewers, and point-by-point calibrations from ${#CHECK_TAGS} independent checkers. Produce two parts:
+
+# Part 1: final review report
+- Delete outright any finding that every checker with a usable calibration marked 'rejected'; do not mention it.
+- Keep any finding at least one checker marked 'upheld'; where the calibrations conflict, or where a finding was marked 'overstated', keep it but drop its severity by one level and tag it ⚖️.
+- Sort by severity (high → medium → low), keeping [LOCATION] [PROBLEM] [FIX] for each finding.
+- Put kept findings tagged [VERIFY-…] in a separate list headed \"Author must verify\", after the main findings. In Part 2 do not rewrite those passages; mark each one as [TODO: verify …].
+- First line: the overall verdict (ACCEPT / MINOR REVISION / MAJOR REVISION / REJECT). Praise and pleasantries are banned here too.
+
+# Part 2: revised full text
+- Rewrite the whole article according to the findings that survived checking. Keep the language of the original and the voice of the author, and change nothing outside the scope of those findings.
+- Wherever the author has to supply data or make the decision, mark the spot in the text as [TODO: …] instead of inventing content on the author's behalf.
+$LANG_RULE
+
+[ORIGINAL TEXT]
+$TEXT
+
+[REVIEWER FINDINGS]
+$ALL_CRIT
+$CAL_ALL"
+else
 run_claude final "You are the editor. You have: the original anonymous article, findings from four reviewers, and point-by-point calibrations from two independent checkers. Produce two parts:
 
 # Part 1: final review report
@@ -423,6 +587,7 @@ $CAL_A
 
 [CHECKER B CALIBRATION]
 $CAL_B"
+fi
 
 # The editor is one more model call and fails the same way the others do: out of
 # quota, it writes its provider's error message and nothing else. Left unchecked
@@ -461,6 +626,7 @@ if [[ -d "$VAULT" ]]; then
     print -r -- "tags: [ai-review$( (( QUICK )) && print -rn -- ', quick' )]"
     print -r -- "date: $(date +%Y-%m-%d)"
     print -r -- "source: ${FILE}"
+    (( PANEL )) && print -r -- "models: [${(j:, :)ROSTER_E}]"
     print -r -- "---"
     print -r -- ""
     cat "$OUT/final.md"
