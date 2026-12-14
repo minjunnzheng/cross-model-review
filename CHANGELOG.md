@@ -4,6 +4,7 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## [Unreleased]
 
+- xreview: two `start` calls in the same second could share one session directory where the `mkdir` command is not exclusive (uutils coreutils on Ubuntu); the session directory is now claimed with zsh's built-in `zf_mkdir`.
 - ai-review: `-q codex` runs quick mode with codex as the single reviewer.
 - ai-review: token accounting — every call records the CLI-reported usage in `usage.tsv`, and each run prints the totals.
 - ai-review: quick mode now fails loudly when the reviewer returns no verdict line, as full-mode lenses already did.

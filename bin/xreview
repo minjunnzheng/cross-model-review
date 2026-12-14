@@ -500,13 +500,18 @@ raise SystemExit(0)
 PY
 }
 
+zmodload -F zsh/files b:zf_mkdir
 make_session_dir() {
   local label="$1" base candidate attempt
   mkdir -p "$ROOT"
   base="$ROOT/$(date +%Y%m%d-%H%M%S)${label:+-$label}"
   candidate="$base"
   for attempt in {0..20}; do
-    if mkdir "$candidate" 2>/dev/null; then
+    # zf_mkdir is zsh's own mkdir(2) call, which fails when the directory already exists.
+    # The mkdir command is not a safe test for "this name is mine": uutils coreutils 0.10
+    # (Ubuntu) lets two concurrent `mkdir d` both exit 0 (measured: 32 of 300 races), and
+    # two starts in the same second then shared one session directory.
+    if zf_mkdir "$candidate" 2>/dev/null; then
       print -r -- "${candidate:A}"
       return 0
     fi
