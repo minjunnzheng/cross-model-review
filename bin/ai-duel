@@ -22,7 +22,8 @@ usage() {
   print -u2 "       ai-duel --models claude,codex,grok \"question\""
   print -u2 "                                        # panel: 2–4 contestants ENGINE[:MODEL] (claude|codex|grok|agy, each once);"
   print -u2 "                                        # every one answers cold, critiques all the others, and judges blind"
-  print -u2 "Models: AI_DUEL_CLAUDE_MODEL (default opus), AI_DUEL_CODEX_MODEL (default: codex's own), AI_DUEL_GROK_MODEL / AI_DUEL_AGY_MODEL"
+  print -u2 "Models: AI_DUEL_CLAUDE_MODEL (default opus), AI_DUEL_CODEX_MODEL (default: codex's own), AI_DUEL_GROK_MODEL / AI_DUEL_AGY_MODEL,"
+  print -u2 "        AI_DUEL_GROK_MAX_TURNS (panel only: grok tool-turn cap, default 30)"
   print -u2 "Env:    AI_DUEL_LANG / AI_LANG (reply language, default en), AI_DUEL_TIMEOUT (default 900s),"
   print -u2 "        AI_DUEL_MODELS (panel roster, same syntax as --models; the flag wins — off unless set),"
   print -u2 "        AI_DUEL_NEUTRAL (opt-in third-party judge: auto|grok|agy|grok,agy — off by default),"
@@ -380,9 +381,15 @@ panel_ask() {   # panel_ask <engine> <out.md> <prompt> [answer|judge]
       capped codex "${f[@]}" -o "$out" "$p" > /dev/null 2> "$err" || true ;;
     grok)
       print -r -- "$p" > "$pf"
-      f=(--prompt-file "$pf" --max-turns "$([[ "$role" == judge ]] && print 8 || print 30)"
+      # A real four-model run (2026-12-14) lost the grok judge to "max turns reached": it spent
+      # all 8 turns testing claims in the sandbox and never wrote the verdict. So the panel cap
+      # is 30 for both roles (AI_DUEL_GROK_MAX_TURNS), and a judge is told to stop testing in
+      # time, because a run that ends without the verdict is thrown away.
+      local rules="$LANG_RULE"
+      [[ "$role" == judge ]] && rules+=" Your tool turns are limited: run at most a few short checks, then write the complete verdict. A run that ends before the verdict table and the five summary headings are written is discarded."
+      f=(--prompt-file "$pf" --max-turns "${AI_DUEL_GROK_MAX_TURNS:-30}"
          --sandbox read-only --output-format plain --always-approve
-         --disallowed-tools "write,edit,web_search,web_fetch" --rules "$LANG_RULE")
+         --disallowed-tools "write,edit,web_search,web_fetch" --rules "$rules")
       [[ -n "$m" ]] && f+=(-m "$m")
       capped "${PBIN[grok]}" "${f[@]}" > "$out" 2> "$err" || true ;;
     agy)
