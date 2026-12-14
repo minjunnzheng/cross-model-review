@@ -1,5 +1,14 @@
 #!/usr/bin/env zsh
 set -eu
+[[ -n "${FAKE_CALL_LOG:-}" ]] && print -r -- claude >> "$FAKE_CALL_LOG"
+
+# ai-duel calls `claude -p … <prompt>` with plain text output (no --output-format):
+# answer with plain text long enough to count as an answer, or fail on request.
+if (( ! ${argv[(Ie)--output-format]} )); then
+  [[ "${FAKE_CLAUDE_DUEL:-ok}" == fail ]] && { print -u2 -- 'fake claude failure: usage limit'; exit 7; }
+  print -r -- 'Fake Claude answer: the proposal holds for small inputs, but it breaks when the cache is cold, because the loader reads the stale index first. Fix the read order.'
+  exit 0
+fi
 
 case "${FAKE_REVIEW_MODE:-pass}" in
   pass)

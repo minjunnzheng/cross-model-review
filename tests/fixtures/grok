@@ -1,0 +1,39 @@
+#!/usr/bin/env zsh
+# Fake grok CLI for the smoke tests.
+#   --output-format json (xreview reviewer, ai-review): one JSON object shaped like the
+#     real one (.text, .sessionId, .usage); the prompt arrives through --prompt-file.
+#     An ai-review prompt is answered by its stage (lens / checker table / editor);
+#     anything else is a review whose verdict follows FAKE_GROK_MODE (pass | changes).
+#   --output-format plain (ai-duel): plain text long enough to count as an answer.
+#   FAKE_GROK_MODE=fail: no output, an error on stderr, exit status 7, in either format.
+set -eu
+[[ -n "${FAKE_CALL_LOG:-}" ]] && print -r -- grok >> "$FAKE_CALL_LOG"
+fmt=plain; prompt=""
+while (( $# )); do
+  case "$1" in
+    --output-format) fmt="${2:-}"; shift ;;
+    --prompt-file) prompt="$(cat "${2:-/dev/null}")"; shift ;;
+    -p) prompt="${2:-}"; shift ;;
+  esac
+  shift
+done
+[[ -n "$prompt" ]] || { print -u2 "fake grok: no prompt"; exit 2; }
+mode="${FAKE_GROK_MODE:-pass}"
+[[ "$mode" == fail ]] && { print -u2 -- 'fake grok failure: rate limited'; exit 7; }
+if [[ "$fmt" != json ]]; then
+  print -r -- 'The Grok answer is that the migration needs a lock: two writers can interleave between the read and the write, and the second one silently overwrites the first.'
+  exit 0
+fi
+if [[ "$prompt" == *'You are the editor'* ]]; then
+  reply=$'VERDICT: MINOR REVISION\n# Part 1\nfake grok editor report'
+elif [[ "$prompt" == *'| # | lens |'* ]]; then
+  reply=$'| # | lens | finding | result | reason |\n|---|---|---|---|---|\n| 1 | style | c | upheld | r |\n| 2 | logic | a | rejected | r |'
+elif [[ "$prompt" == *'ANONYMOUS SUBMISSION'* ]]; then
+  reply=$'[LOCATION] fake grok lens\nVERDICT: MINOR REVISION'
+elif [[ "$mode" == changes ]]; then
+  reply=$'[MAJOR] fake grok finding\nVERDICT: CHANGES-REQUESTED'
+else
+  reply=$'grok checked the plan\nVERDICT: PASS'
+fi
+jq -cn --arg r "$reply" '{text: $r, stopReason: "end_turn", sessionId: "fake-grok-thread",
+  usage: {input_tokens: 50, cache_read_input_tokens: 20, cache_creation_input_tokens: 5, output_tokens: 8, reasoning_tokens: 3}}'

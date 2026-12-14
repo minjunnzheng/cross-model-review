@@ -3,14 +3,41 @@
 # writes a review with a verdict line to the -o file and prints the JSONL events
 # codex 0.159 emits, including one turn.completed usage record.
 # Kept out of tests/fixtures/ itself so the xreview tests never see a codex on PATH.
+#
+# Two more shapes, for the panel tests (their only use of a codex on PATH):
+#   - xreview reviewer: `codex exec [resume <thread>] … --json -` with the prompt on stdin and
+#     no -o; prints the JSONL of one agent message whose verdict follows FAKE_CODEX_REVIEW
+#     (pass | changes | fail).
+#   - ai-duel: `codex exec … -o <file> <prompt>` without --json; writes a plain answer long
+#     enough to count, or fails when FAKE_CODEX_DUEL=fail.
 set -eu
-out=""
+[[ -n "${FAKE_CALL_LOG:-}" ]] && print -r -- codex >> "$FAKE_CALL_LOG"
+out=""; json=0; resume=0
 prompt="${@[-1]}"
 while (( $# )); do
   if [[ "$1" == "-o" ]]; then out="$2"; shift; fi
+  [[ "$1" == "--json" ]] && json=1
+  [[ "$1" == "resume" ]] && resume=1
   shift
 done
+if [[ -z "$out" && "$json" == 1 && "$prompt" == "-" ]]; then
+  cat > /dev/null
+  case "${FAKE_CODEX_REVIEW:-pass}" in
+    fail) print -u2 -- 'fake codex failure: usage limit reached'; exit 7 ;;
+    changes) msg=$'[BLOCKER] fake codex finding\nVERDICT: CHANGES-REQUESTED' ;;
+    *) msg=$'codex checked the plan\nVERDICT: PASS' ;;
+  esac
+  (( resume )) || print -r -- '{"type":"thread.started","thread_id":"fake-codex-thread"}'
+  jq -cn --arg t "$msg" '{type: "item.completed", item: {type: "agent_message", text: $t}}'
+  print -r -- '{"type":"turn.completed","usage":{"input_tokens":30,"cached_input_tokens":10,"output_tokens":5}}'
+  exit 0
+fi
 [[ -n "$out" ]] || { print -u2 "fake codex: no -o"; exit 9; }
+if (( ! json )); then
+  [[ "${FAKE_CODEX_DUEL:-ok}" == fail ]] && { : > "$out"; print -u2 -- 'ERROR: fake codex usage limit'; exit 1; }
+  print -r -- 'Fake Codex answer: the design is wrong about retries, because an idempotency key is never stored, so a retried request is applied twice under load.' > "$out"
+  exit 0
+fi
 if [[ "${FAKE_CODEX_MODE:-ok}" == "429" ]]; then
   # What codex 0.159 does when several calls run at once: an empty -o file and the
   # reason only in the JSONL stream, exit status 0.

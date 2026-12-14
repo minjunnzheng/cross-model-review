@@ -7,12 +7,20 @@
 #   FAKE_AGY_MODE=error   a failed run: status ERROR, the reason in .error, exit status 1
 # The prompt must arrive as the argument of -p; agy reads none from stdin.
 set -eu
-prompt=""
+[[ -n "${FAKE_CALL_LOG:-}" ]] && print -r -- agy >> "$FAKE_CALL_LOG"
+prompt=""; json=0
 while (( $# )); do
   if [[ "$1" == "-p" ]]; then prompt="${2:-}"; shift; fi
+  [[ "$1" == "--output-format" && "${2:-}" == json ]] && json=1
   shift
 done
 [[ -n "$prompt" ]] || { print -u2 "flag needs an argument: -p"; exit 2; }
+# ai-duel uses the default text output: plain text, long enough to count as an answer.
+if (( ! json )); then
+  [[ "${FAKE_AGY_MODE:-pass}" == pass ]] || { print -u2 -- 'fake agy failure: quota exhausted'; exit 1; }
+  print -r -- 'Fake Gemini answer: the plan is sound only if the queue is drained before shutdown; otherwise the last batch is lost, and the retry logic cannot see it.'
+  exit 0
+fi
 case "${FAKE_AGY_MODE:-pass}" in
   pass)
     print -r -- '{"conversation_id":"fake-agy-thread","status":"SUCCESS","response":"[LOCATION] fake\nVERDICT: PASS\n","duration_seconds":1.5,"num_turns":1,"usage":{"input_tokens":70,"output_tokens":9,"thinking_tokens":5,"cache_read_tokens":30,"total_tokens":79}}'
