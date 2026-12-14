@@ -18,8 +18,13 @@ usage() {
   print -u2 "       ai-duel -c \"follow-up…\"            # continue from the last conclusion (state: .ai-duel/ in the cwd), full run"
   print -u2 "       ai-duel -q claude \"follow-up…\"     # quick follow-up: ask Claude only, answer directly"
   print -u2 "       ai-duel -q codex  \"follow-up…\"     # quick follow-up: ask Codex only (only the named CLI is needed)"
+  print -u2 "       ai-duel -q grok|agy \"follow-up…\"   # quick follow-up with Grok or Antigravity (Gemini)"
+  print -u2 "       ai-duel --models claude,codex,grok \"question\""
+  print -u2 "                                        # panel: 2–4 contestants ENGINE[:MODEL] (claude|codex|grok|agy, each once);"
+  print -u2 "                                        # every one answers cold, critiques all the others, and judges blind"
   print -u2 "Models: AI_DUEL_CLAUDE_MODEL (default opus), AI_DUEL_CODEX_MODEL (default: codex's own), AI_DUEL_GROK_MODEL / AI_DUEL_AGY_MODEL"
   print -u2 "Env:    AI_DUEL_LANG / AI_LANG (reply language, default en), AI_DUEL_TIMEOUT (default 900s),"
+  print -u2 "        AI_DUEL_MODELS (panel roster, same syntax as --models; the flag wins — off unless set),"
   print -u2 "        AI_DUEL_NEUTRAL (opt-in third-party judge: auto|grok|agy|grok,agy — off by default),"
   print -u2 "        AI_DUEL_VAULT (transcript directory, default ~/notes), AI_DUEL_CONTEXT_FILE (project index)"
 }
@@ -27,16 +32,33 @@ usage() {
 CONTINUE=0
 QUICK=0
 QMODEL="claude"   # default model for quick mode; override with -q codex
+# --models LIST (or --models=LIST) may come first, or right after -c.
+MODELS_SPEC=""; MODELS_FLAG=0
+take_models() {   # sets MODELS_SPEC / MODELS_FLAG and NSHIFT from "$@"
+  NSHIFT=0
+  case "${1:-}" in
+    --models)   MODELS_FLAG=1; MODELS_SPEC="${2:-}"; NSHIFT=$(( $# >= 2 ? 2 : 1 )) ;;
+    --models=*) MODELS_FLAG=1; MODELS_SPEC="${1#--models=}"; NSHIFT=1 ;;
+  esac
+}
+take_models "$@"; shift $NSHIFT
 case "${1:-}" in
   -h|--help) usage; exit 0 ;;
   -c|--continue) CONTINUE=1; shift ;;
   -q|--quick)
     QUICK=1; CONTINUE=1; shift   # quick mode is a continue mode as well
     case "${1:-}" in
-      claude|codex) QMODEL="$1"; shift ;;   # only consume this argument if it names a model
+      claude|codex|grok|agy) QMODEL="$1"; shift ;;   # only consume this argument if it names a model
     esac
     ;;
 esac
+(( MODELS_FLAG )) || { take_models "$@"; shift $NSHIFT; }
+if (( MODELS_FLAG )); then
+  [[ -n "$MODELS_SPEC" ]] || { print -u2 "✗ --models needs ENGINE[:MODEL],ENGINE[:MODEL]… (engines: claude codex grok agy)"; exit 1; }
+  (( ! QUICK )) || { print -u2 "✗ -q asks a single model; --models does not apply to it"; exit 1; }
+fi
+# AI_DUEL_MODELS is the same roster from the environment; quick mode ignores it.
+(( MODELS_FLAG || QUICK )) || MODELS_SPEC="${AI_DUEL_MODELS:-}"
 
 # ── Output language ──────────────────────────────────────────────
 # The contestant/judge models answer in this language. English by default.
@@ -54,8 +76,55 @@ require_cli() {
   command -v "$1" > /dev/null 2>&1 || { print -u2 "✗ Required CLI not found: $1"; exit 1; }
 }
 require_cli perl
-if (( QUICK )); then
-  require_cli "$QMODEL"
+
+# ── Panel roster (opt-in) ────────────────────────────────────────
+# A panel exists only when the user names it (--models / AI_DUEL_MODELS); it is never
+# assembled from whichever CLIs happen to be on PATH — the same reason the neutral judge
+# below is opt-in: who receives the question has to be said out loud. Each named engine
+# must be there; a missing CLI stops the run before any model is called, rather than
+# quietly running a smaller panel than the one that was asked for.
+PANEL=0
+ROSTER_E=(); ROSTER_M=()
+typeset -A PMODEL PBIN DNAME
+DNAME=(claude Claude codex Codex grok Grok agy Antigravity)
+find_grok() { local b="${AI_DUEL_GROK_BIN:-$(command -v grok 2>/dev/null || true)}"
+              [[ -z "$b" && -x "$HOME/.grok/bin/grok" ]] && b="$HOME/.grok/bin/grok"; print -r -- "$b"; }
+find_agy()  { local b="${AI_DUEL_AGY_BIN:-$(command -v agy 2>/dev/null || true)}"
+              [[ -z "$b" && -x "$HOME/.local/bin/agy" ]] && b="$HOME/.local/bin/agy"; print -r -- "$b"; }
+# engine_setup <engine> <model-from-spec> — resolve the CLI and the model, or stop.
+engine_setup() {
+  local e="$1" m="$2"
+  case "$e" in
+    claude) require_cli claude; PBIN[claude]=claude; m="${m:-${AI_DUEL_CLAUDE_MODEL:-opus}}" ;;
+    codex)  require_cli codex;  PBIN[codex]=codex;   m="${m:-${AI_DUEL_CODEX_MODEL:-}}" ;;
+    grok)   PBIN[grok]="$(find_grok)"
+            [[ -n "${PBIN[grok]}" ]] || { print -u2 "✗ Required CLI not found: grok (looked on PATH and in ~/.grok/bin)"; exit 1; }
+            m="${m:-${AI_DUEL_GROK_MODEL:-}}" ;;
+    agy)    PBIN[agy]="$(find_agy)"
+            [[ -n "${PBIN[agy]}" ]] || { print -u2 "✗ Required CLI not found: agy"; exit 1; }
+            m="${m:-${AI_DUEL_AGY_MODEL:-gemini-4-neon-high}}"
+            # Claude behind agy is a second Claude in disguise, not a Gemini contestant.
+            [[ "${m:l}" != *claude* ]] || { print -u2 "✗ agy takes part as the Gemini family; $m is a Claude model. Pick a Gemini model (see: agy models), or name claude itself."; exit 1; } ;;
+  esac
+  PMODEL[$e]="$m"
+}
+if [[ -n "$MODELS_SPEC" ]]; then
+  PANEL=1
+  for _item in "${(@s:,:)MODELS_SPEC}"; do
+    _item="${_item//[[:space:]]/}"
+    [[ -n "$_item" ]] || { print -u2 "✗ --models has an empty entry (got: $MODELS_SPEC)"; exit 1; }
+    _e="${_item%%:*}"; _m=""; [[ "$_item" == *:* ]] && _m="${_item#*:}"
+    [[ "$_e" == (claude|codex|grok|agy) ]] \
+      || { print -u2 "✗ --models entries must be ENGINE[:MODEL] with ENGINE one of: claude codex grok agy (got: $_item)"; exit 1; }
+    (( ${ROSTER_E[(Ie)$_e]} == 0 )) \
+      || { print -u2 "✗ --models names $_e more than once; each engine may take part at most once (got: $MODELS_SPEC)"; exit 1; }
+    ROSTER_E+=("$_e"); ROSTER_M+=("$_m")
+  done
+  (( ${#ROSTER_E} >= 2 )) \
+    || { print -u2 "✗ --models needs at least two engines (got: $MODELS_SPEC); for one model use -q ENGINE"; exit 1; }
+  for _i in {1..${#ROSTER_E}}; do engine_setup "${ROSTER_E[_i]}" "${ROSTER_M[_i]}"; done
+elif (( QUICK )); then
+  if [[ "$QMODEL" == (grok|agy) ]]; then engine_setup "$QMODEL" ""; else require_cli "$QMODEL"; fi
 else
   require_cli claude
   require_cli codex
@@ -171,6 +240,15 @@ if [[ -n "$NEUTRAL" ]]; then
     fi
   fi
 fi
+# In a panel, an engine that competes judges as a contestant; it is not also a neutral judge.
+if (( PANEL )); then
+  if (( GROK_ON )) && (( ${ROSTER_E[(Ie)grok]} )); then
+    GROK_ON=0; echo "  (grok is a contestant in this panel, so it judges as a contestant, not as the neutral judge)"
+  fi
+  if (( AGY_ON )) && (( ${ROSTER_E[(Ie)agy]} )); then
+    AGY_ON=0; echo "  (agy is a contestant in this panel, so it judges as a contestant, not as the neutral judge)"
+  fi
+fi
 
 # Grok judge: CLI mode is a single grok -p turn (read-only sandbox + tools blocked + perl
 # alarm for the timeout); API mode goes through the xAI OpenAI-compatible API, with the key
@@ -258,6 +336,84 @@ fi
 NOFLATTER+="
 $LANG_RULE"
 
+# Strip identity leaks: wipe only author clues of the "answer/view of model such-and-such"
+# kind. Claude/Codex are deliberately NOT replaced globally — that would mangle objective
+# claims such as "Claude CLI" or "codex exec". A panel can also contain Grok and Gemini
+# (via Antigravity / agy), so it adds the same narrow rules for those names; the default
+# Claude-vs-Codex duel keeps exactly the rules above.
+scrub_identity_leaks() {
+  sed -E \
+    -e 's/[Cc]laude[[:space:]]*(的)?(回答|答案|觀點|版本|說法|主張)/匿名答案的\2/g' \
+    -e 's/[Cc]odex[[:space:]]*(的)?(回答|答案|觀點|版本|說法|主張)/匿名答案的\2/g' \
+    -e 's/[Cc]laude[[:space:]]+(answer|response|view|version|claim)/anonymous answer/g' \
+    -e 's/[Cc]odex[[:space:]]+(answer|response|view|version|claim)/anonymous answer/g' \
+    -e 's/另一個 ?AI/匿名答案/g' \
+  | if (( PANEL )); then
+      sed -E \
+        -e 's/([Gg]rok|[Gg]emini|[Aa]ntigravity)[[:space:]]*(的)?(回答|答案|觀點|版本|說法|主張)/匿名答案的\3/g' \
+        -e 's/(^|[^[:alnum:]_])(agy|AGY)[[:space:]]*(的)?(回答|答案|觀點|版本|說法|主張)/\1匿名答案的\4/g' \
+        -e 's/([Gg]rok|[Gg]emini|[Aa]ntigravity)[[:space:]]+(answer|response|view|version|claim)/anonymous answer/g' \
+        -e 's/(^|[^[:alnum:]_])(agy|AGY)[[:space:]]+(answer|response|view|version|claim)/\1anonymous answer/g'
+    else
+      cat
+    fi
+}
+
+# ── Panel calls (--models, and -q grok / -q agy) ─────────────────
+# One function per engine with one contract: answer → $2, stderr → ${2%.md}.err, always
+# returns 0 (the caller checks the file with answered()). Same guards as the fixed duel:
+# claude without session persistence, codex read-only, grok in its read-only sandbox with
+# writes and web tools removed, agy in its sandbox and pinned to its Default permission
+# mode. grok gets the prompt as a file, so a long Round 2/3 prompt is not limited by the
+# size of one argv string; agy only takes -p, so a very long prompt is handed to it as a
+# file path to read instead.
+AGY_READ_GUARD='Tool limits for this run: you can read and search files, and nothing else. Do not run shell commands and do not write or edit files — this is a headless run, such a call is auto-denied and ends your turn at once with nothing delivered. Deliver your whole answer as your reply text.'
+AGY_TEXT_GUARD='You are a text-only judge: do not use any tool, do not read or write any file, do not run any command — this is a headless run, and a shell command or a file write is auto-denied and ends your turn with no verdict delivered. Output the full verdict directly as plain text.'
+panel_ask() {   # panel_ask <engine> <out.md> <prompt> [answer|judge]
+  local e="$1" out="$2" p="$3" role="${4:-answer}" m="${PMODEL[$1]:-}" err="${2%.md}.err" pf="${2%.md}.prompt"
+  local -a f
+  case "$e" in
+    claude)
+      capped claude -p --no-session-persistence --model "$m" "$p" > "$out" 2> "$err" || true ;;
+    codex)
+      f=(exec --ephemeral --skip-git-repo-check -s read-only); [[ -n "$m" ]] && f+=(-m "$m")
+      capped codex "${f[@]}" -o "$out" "$p" > /dev/null 2> "$err" || true ;;
+    grok)
+      print -r -- "$p" > "$pf"
+      f=(--prompt-file "$pf" --max-turns "$([[ "$role" == judge ]] && print 8 || print 30)"
+         --sandbox read-only --output-format plain --always-approve
+         --disallowed-tools "write,edit,web_search,web_fetch" --rules "$LANG_RULE")
+      [[ -n "$m" ]] && f+=(-m "$m")
+      capped "${PBIN[grok]}" "${f[@]}" > "$out" 2> "$err" || true ;;
+    agy)
+      local guard="$AGY_READ_GUARD" body
+      [[ "$role" == judge ]] && guard="$AGY_TEXT_GUARD"
+      print -r -- "$p" > "$pf"
+      if (( $(wc -c < "$pf") > 100000 )); then
+        body="$AGY_READ_GUARD $LANG_RULE
+
+Your full instructions are in this file: $pf
+Read that file in full now and follow it exactly."
+      else
+        body="$guard $LANG_RULE
+
+$p"
+      fi
+      capped "${PBIN[agy]}" --sandbox --settings '{"agentMode":""}' --model "$m" -p "$body" > "$out" 2> "$err" || true ;;
+  esac
+  [[ -f "$out" ]] || : > "$out"
+  return 0
+}
+
+shuffled() {   # print the arguments in random order, one per line (Fisher–Yates)
+  local -a a; a=("$@"); local i j t
+  for (( i = ${#a}; i > 1; i-- )); do
+    j=$(( RANDOM % i + 1 )); t="${a[i]}"; a[i]="${a[j]}"; a[j]="$t"
+  done
+  (( ${#a} )) && print -rl -- "${a[@]}"
+  return 0
+}
+
 # ── Quick follow-up mode: one AI answers directly, peer critique and verdict skipped ──
 if (( QUICK )); then
   echo "⚡ Quick follow-up (single AI: $QMODEL, skipping peer critique and verdict)…"
@@ -265,10 +421,20 @@ if (( QUICK )); then
     capped claude "${CLAUDE_FLAGS[@]}" "$NOFLATTER
 
 $FULL" | tee "$OUT/answer.md" | sed 's/^/│Claude│ /'
-  else
+  elif [[ "$QMODEL" == "codex" ]]; then
     capped codex "${CODEX_FLAGS[@]}" -o "$OUT/answer.md" "$NOFLATTER
 
 $FULL" > /dev/null 2> "$OUT/answer.err"
+    cat "$OUT/answer.md"
+  else
+    panel_ask "$QMODEL" "$OUT/answer.md" "$NOFLATTER
+
+$FULL"
+    if ! answered "$OUT/answer.md"; then
+      print -u2 "✗ $QMODEL returned no usable answer (timed out after ${TO}s, out of quota, or the CLI failed)."
+      [[ -s "$OUT/answer.err" ]] && { print -u2 "  answer.err (tail):"; tail -5 "$OUT/answer.err" | sed 's/^/    /' >&2; }
+      exit 1
+    fi
     cat "$OUT/answer.md"
   fi
 
@@ -311,6 +477,273 @@ $FULL" > /dev/null 2> "$OUT/answer.err"
   exit 0
 fi
 # ────────────────────────────────────────────────────────────────────
+
+# ── Panel mode (--models): N contestants, same three rounds ─────
+# Round 1: every rostered engine answers cold, in parallel. Round 2: each one reads ALL
+# the other usable Round-1 answers, anonymised and shuffled, and revises. Round 3: the
+# final answers get random labels X/Y/Z/W; every contestant judges blind (and so does any
+# AI_DUEL_NEUTRAL engine that is not competing). Only claims that at least two sides made
+# in Round 1 count as independent consensus. The fixed Claude-vs-Codex duel further down
+# is untouched by any of this.
+if (( PANEL )); then
+  LABELS=(X Y Z W)
+  RDESC=()
+  for e in "${ROSTER_E[@]}"; do RDESC+=("${DNAME[$e]} (${PMODEL[$e]:-its default model})"); done
+  print -r -- "panel: ${(j:, :)RDESC}" > "$OUT/roster.txt"
+  echo "▶ Round 1: ${#ROSTER_E} contestants answer independently (${(j:, :)RDESC})…"
+  for e in "${ROSTER_E[@]}"; do
+    panel_ask "$e" "$OUT/$e-1.md" "$NOFLATTER
+
+$FULL" &
+  done
+  wait
+
+  SURV=(); LOST=()
+  for e in "${ROSTER_E[@]}"; do
+    if answered "$OUT/$e-1.md"; then SURV+=("$e"); else LOST+=("$e"); fi
+  done
+  report_lost() {   # report_lost <round> <engine…>
+    local r="$1" e; shift
+    for e in "$@"; do
+      [[ -s "$OUT/$e-$r.md" ]] && print -u2 "  $e-$r.md: $(head -c 120 "$OUT/$e-$r.md")"
+      [[ -s "$OUT/$e-$r.err" ]] && { print -u2 "  $e-$r.err (tail):"; tail -5 "$OUT/$e-$r.err" | sed 's/^/    /' >&2; }
+    done
+    return 0
+  }
+  if (( ${#LOST} )); then
+    LOSTN=(); for e in "${LOST[@]}"; do LOSTN+=("${DNAME[$e]}"); done
+    print -u2 "⚠ ${(j:, :)LOSTN} returned no usable Round 1 answer (timed out after ${TO}s, out of quota, or the CLI failed)."
+    report_lost 1 "${LOST[@]}"
+    if (( ${#SURV} < 2 )); then
+      print -u2 "✗ Fewer than two contestants answered, so there is nothing to critique against or judge between; rounds 2 and 3 are skipped."
+      print -u2 "  Whatever did arrive is kept in $OUT/ — re-run once the failing CLI is available again."
+      exit 1
+    fi
+    SURVN=(); for e in "${SURV[@]}"; do SURVN+=("${DNAME[$e]}"); done
+    print -u2 "  Continuing with the ${#SURV} that answered: ${(j:, :)SURVN}. They are the whole panel from here on."
+  fi
+
+  echo "▶ Round 2: each contestant reads the other $(( ${#SURV} - 1 )) answer(s) (anonymous, shuffled), names the blind spots, and improves…"
+  for e in "${SURV[@]}"; do
+    others=("${(@)SURV:#$e}")
+    order=("${(@f)$(shuffled "${others[@]}")}")
+    block=""; k=0
+    for o in "${order[@]}"; do
+      (( ++k ))
+      block+="
+[Answer $k]
+$(scrub_identity_leaks < "$OUT/$o-1.md")
+"
+    done
+    print -r -- "${(j:,:)order}" > "$OUT/_r2-order-$e.txt"
+    panel_ask "$e" "$OUT/$e-2.md" "$NOFLATTER
+
+Original question:
+$FULL
+
+Below are the other answers to the same question (${#order} in all), anonymous and in random order. Point out their errors, blind spots and omissions directly — do not open by saying what they got right — then give your **improved final answer**.
+Do not guess or mention which model wrote any of them; discuss only the content itself:
+$block" &
+  done
+  wait
+
+  FINAL=(); R2LOST=()
+  for e in "${SURV[@]}"; do
+    if answered "$OUT/$e-2.md"; then FINAL+=("$e"); else R2LOST+=("$e"); fi
+  done
+  if (( ${#R2LOST} )); then
+    LOSTN=(); for e in "${R2LOST[@]}"; do LOSTN+=("${DNAME[$e]}"); done
+    print -u2 "⚠ ${(j:, :)LOSTN} returned no usable Round 2 answer; dropped from the verdict and from judging."
+    report_lost 2 "${R2LOST[@]}"
+    if (( ${#FINAL} < 2 )); then
+      print -u2 "✗ Fewer than two final answers, so there is nothing to judge. Rounds 1 and 2 are kept in $OUT/."
+      exit 1
+    fi
+  fi
+
+  # Round 3: random labels, scrubbed copies of the final and the Round 1 answers.
+  PERM=("${(@f)$(shuffled "${FINAL[@]}")}")
+  NF=${#PERM}
+  LBL=("${(@)LABELS[1,NF]}")
+  MAPP=(); ANS_BLOCK=""; R1_BLOCK=""; LR1S=()
+  for i in {1..$NF}; do
+    e="${PERM[i]}"; L="${LBL[i]}"; LR1S+=("$L-R1")
+    MAPP+=("$L=${DNAME[$e]}")
+    scrub_identity_leaks < "$OUT/$e-2.md" > "$OUT/_$L.md"
+    scrub_identity_leaks < "$OUT/$e-1.md" > "$OUT/_${L}1.md"
+    ANS_BLOCK+="
+[Answer $L]
+$(cat "$OUT/_$L.md")
+"
+    R1_BLOCK+="
+[$L-R1: $L's Round 1 answer, written alone]
+$(cat "$OUT/_${L}1.md")
+"
+  done
+  MAP="${(j:, :)MAPP}"
+  print -r -- "$MAP" > "$OUT/_mapping.txt"
+  LJ="${(j:, :)LBL}"; LR1="${(j:, :)LR1S}"
+
+  judge_prompt_panel() {  # $1 = identity line
+    print -r -- "Original question:
+$FULL
+
+Below are $NF **anonymous** final answers ($LJ). $1
+Each side first answered alone (Round 1, given below as $LR1), then read all the other answers and revised (the final answers $LJ). Judge the final answers; use the Round 1 answers only to tell where each claim came from.
+If a name such as Claude, Codex, Grok, Gemini, Antigravity, OpenAI, Anthropic, xAI or Google appears in an answer, first decide whether it is a product/tool being discussed or a clue to the author identity; ignore only the latter.
+Do not judge which answer is better overall. Deliver a **claim-level verdict**:
+
+Step 1 | Extract atomic claims: split the key assertions of every final answer into separate claims.
+Step 2 | Judge each claim one by one and output a table with these columns:
+| Claim | Supported by (the labels whose final answer makes it, e.g. X+Z, or all, or none) | Origin (R1 independent: name the labels whose Round 1 answer made it — needs ≥2 / adopted in R2 / one side only) | Evidence level (tested/CLI help/official docs/reasoning only/none) | Verdict (correct/wrong/uncertain) | Basis |
+  - **Origin**: \"R1 independent\" = at least two Round 1 answers already made the claim, each on its own; write the labels, e.g. \"R1 independent (X, Z)\". \"adopted in R2\" = two or more final answers make it, but at most one Round 1 answer did, so the others took it over after reading it. \"one side only\" = only one final answer makes it. Decide this from the Round 1 answers, not from how confident the final answers sound.
+  - **Verifiable facts** (commands, flags, APIs, numbers): the evidence level must be a real test or documentation, otherwise the verdict is always \"uncertain\". A confident tone is not grounds for calling something correct.
+  - **Executable questions** (code, whether a command is right): state plainly that a real test / CLI help / lint / diff decides it, not a vote between models.
+Step 3 | Summarise by category, under exactly these five headings:
+## ✅ Independent consensus (origin \"R1 independent\": at least two of the $NF sides claimed it in Round 1, before seeing each other, with evidence; give each claim's count, e.g. \"2 of $NF\")
+## 🔁 Agreed only after the exchange (origin \"adopted in R2\"; one side's idea, so it counts as a single source, not as agreement)
+## ⚖️ Needs a human decision (the answers conflict and you cannot settle it with evidence)
+## 🔬 Needs a source or a real test (important, no external evidence available yet)
+## 🛠️ Executable questions (settled by a test or a command, not by voting)
+$ANS_BLOCK$R1_BLOCK
+$NODELEGATE
+$LANG_RULE"
+  }
+  JP_SELF="$(judge_prompt_panel 'One of them may be your own, but you are **not allowed to guess at or hint at the author**.')"
+  JP_NEUTRAL="$(judge_prompt_panel 'All of them were written by other AIs; you are a neutral third party who did not compete, and you must not guess at or hint at the author.')"
+
+  JN=(); for e in "${FINAL[@]}"; do JN+=("${DNAME[$e]}"); done
+  JUDGES="${(j:, :)JN}"
+  (( GROK_ON )) && JUDGES+=", Grok(neutral·$GROK_VIA)"
+  (( AGY_ON ))  && JUDGES+=", Antigravity(neutral)"
+  echo "▶ Round 3: blind review + claim-level verdict ($NF anonymous answers; judges: $JUDGES)…"
+  for e in "${FINAL[@]}"; do panel_ask "$e" "$OUT/judge-$e.md" "$JP_SELF" judge & done
+  if (( GROK_ON )); then grok_judge "$JP_NEUTRAL" > "$OUT/judge-grok.md" & fi
+  if (( AGY_ON ));  then agy_judge  "$JP_NEUTRAL" > "$OUT/judge-agy.md" & fi
+  wait
+
+  JUDGE_LOST=(); JUDGE_OK=0
+  for e in "${FINAL[@]}"; do
+    if answered "$OUT/judge-$e.md"; then (( ++JUDGE_OK )); else JUDGE_LOST+=("${DNAME[$e]}"); fi
+  done
+  (( GROK_ON )) && { if answered "$OUT/judge-grok.md"; then (( ++JUDGE_OK )); else JUDGE_LOST+=("Grok"); fi; }
+  (( AGY_ON ))  && { if answered "$OUT/judge-agy.md";  then (( ++JUDGE_OK )); else JUDGE_LOST+=("Antigravity"); fi; }
+  if (( ${#JUDGE_LOST} )); then
+    print -u2 "⚠ No usable verdict from: ${JUDGE_LOST[*]} (timed out after ${TO}s, out of quota, or the CLI failed)."
+    if (( JUDGE_OK < 2 )); then
+      print -u2 "✗ Fewer than two judges returned a verdict, so there is nothing to compare."
+      print -u2 "  The answers and the peer critiques are kept in $OUT/ — re-run the judging"
+      print -u2 "  once the failing CLI is back rather than repeating rounds 1 and 2."
+      exit 1
+    fi
+    print -u2 "  Continuing with the remaining judges; final.md is thinner than a full run."
+  fi
+
+  JL=(A B C D E F)
+  {
+    print -r -- "> ⚖️ Blind-review mapping: **$MAP** (the judges saw $NF anonymous answers under random labels, with identity clues scrubbed)"
+    print -r -- "> Panel (--models): ${(j:, :)RDESC}"
+    DN=(); for e in "${LOST[@]}"; do DN+=("${DNAME[$e]}"); done
+    (( ${#DN} )) && print -r -- "> Dropped after Round 1 (no usable answer): ${(j:, :)DN}"
+    DN=(); for e in "${R2LOST[@]}"; do DN+=("${DNAME[$e]}"); done
+    (( ${#DN} )) && print -r -- "> Dropped after Round 2 (no usable final answer): ${(j:, :)DN}"
+    print -r -- "> **Limits of the method (stated honestly)**: double-blind review can only **reduce and expose** bias. It cannot make an argument correct."
+    print -r -- "> \"The conclusions agree\" = **model consensus**, which is not the same as truth — the models may share a preference for answers that are complete and confident rather than factually right."
+    print -r -- "> ✅ lists only claims at least two sides made **in Round 1, before seeing each other**, with how many of the $NF did. Claims taken over after reading the others in Round 2 are under 🔁 and count as one source."
+    if (( GROK_ON || AGY_ON )); then
+      print -r -- "> Judging panel: every contestant (family-level self-preference can survive the blinding) + neutral judge(s) ${JUDGES#${(j:, :)JN}, }. Anything marked 🔬/🛠️ **must be confirmed by you** against documentation or a real test."
+    else
+      print -r -- "> Judging panel: every contestant, **no third-party neutral judge** (family-level self-preference can survive the blinding); anything marked 🔬/🛠️ **must be confirmed by you** against documentation or a real test."
+    fi
+    j=0
+    for e in "${FINAL[@]}"; do
+      (( ++j ))
+      print -r -- ""
+      print -r -- "# Judge ${JL[j]}: ${DNAME[$e]} (contestant · blind · claim-level)"
+      print -r -- ""
+      cat "$OUT/judge-$e.md"
+    done
+    if (( GROK_ON )); then
+      (( ++j ))
+      print -r -- ""
+      print -r -- "# Judge ${JL[j]}: Grok (neutral · did not compete · via $GROK_VIA · claim-level)"
+      print -r -- ""
+      cat "$OUT/judge-grok.md"
+    fi
+    if (( AGY_ON )); then
+      (( ++j ))
+      print -r -- ""
+      print -r -- "# Judge ${JL[j]}: Antigravity (neutral · did not compete · claim-level)"
+      print -r -- ""
+      cat "$OUT/judge-agy.md"
+    fi
+  } > "$OUT/final.md"
+
+  VAULT="${AI_DUEL_VAULT:-$HOME/notes}"
+  NOTE_DIR="$VAULT/ai-duel"
+  TS="$(date +%Y%m%d-%H%M%S)"
+  TITLE="$(print -r -- "$PROMPT" | tr '\n' ' ' | sed 's#[/\\:*?"<>|]# #g' | cut -c1-40)"
+  NOTE="$NOTE_DIR/${TS} ${TITLE}.md"
+  FM=(); for e in "${FINAL[@]}"; do [[ "$e" == agy ]] && FM+=(antigravity) || FM+=("$e"); done
+  ANSFM="${(j:, :)FM}"
+  (( GROK_ON )) && FM+=(grok)
+  (( AGY_ON ))  && FM+=(antigravity)
+  MODELS="${(j:, :)FM}"
+  if [[ -d "$VAULT" ]]; then
+    mkdir -p "$NOTE_DIR"
+    {
+      print -r -- "---"
+      print -r -- "tags: [ai-duel, panel]"
+      print -r -- "date: $(date +%Y-%m-%d)"
+      print -r -- "models: [$MODELS]"
+      print -r -- "---"
+      print -r -- ""
+      print -r -- "# Question"
+      print -r -- ""
+      print -r -- "$PROMPT"
+      print -r -- ""
+      print -r -- "# Combined conclusion"
+      print -r -- ""
+      cat "$OUT/final.md"
+      print -r -- ""
+      print -r -- "---"
+      for e in "${FINAL[@]}"; do
+        print -r -- ""
+        print -r -- "## ${DNAME[$e]} answer after peer critique"
+        print -r -- ""
+        cat "$OUT/$e-2.md"
+      done
+    } > "$NOTE"
+    echo
+    echo "✅ Done. Filed into the vault: ${NOTE#$HOME/}"
+    ANS_DIR="$VAULT/ai-duel-ans"
+    ANS="$ANS_DIR/${TS} ${TITLE}.md"
+    mkdir -p "$ANS_DIR"
+    {
+      print -r -- "---"
+      print -r -- "tags: [ai-duel-ans, panel]"
+      print -r -- "date: $(date +%Y-%m-%d)"
+      print -r -- "models: [$ANSFM]"
+      print -r -- "---"
+      print -r -- ""
+      print -r -- "# Question"
+      print -r -- ""
+      print -r -- "$PROMPT"
+      for e in "${FINAL[@]}"; do
+        print -r -- ""
+        print -r -- "# ${DNAME[$e]} improved final answer"
+        print -r -- ""
+        cat "$OUT/$e-2.md"
+      done
+    } > "$ANS"
+    echo "✅ Improved answers saved separately: ${ANS#$HOME/}"
+    echo "   Working files (raw output of each round) kept in ${OUT}/"
+  else
+    echo
+    echo "⚠️ Vault $VAULT not found; output written to $OUT/ only."
+  fi
+  exit 0
+fi
 
 echo "▶ Round 1: both sides answer independently…"
 capped claude "${CLAUDE_FLAGS[@]}" "$NOFLATTER
@@ -379,17 +812,6 @@ else
 fi
 print -r -- "$MAP" > "$OUT/_mapping.txt"
 
-# Strip identity leaks: wipe only author clues of the "answer/view of model such-and-such"
-# kind. Claude/Codex are deliberately NOT replaced globally — that would mangle objective
-# claims such as "Claude CLI" or "codex exec".
-scrub_identity_leaks() {
-  sed -E \
-    -e 's/[Cc]laude[[:space:]]*(的)?(回答|答案|觀點|版本|說法|主張)/匿名答案的\2/g' \
-    -e 's/[Cc]odex[[:space:]]*(的)?(回答|答案|觀點|版本|說法|主張)/匿名答案的\2/g' \
-    -e 's/[Cc]laude[[:space:]]+(answer|response|view|version|claim)/anonymous answer/g' \
-    -e 's/[Cc]odex[[:space:]]+(answer|response|view|version|claim)/anonymous answer/g' \
-    -e 's/另一個 ?AI/匿名答案/g'
-}
 scrub_identity_leaks < "$JIA" > "$OUT/_jia.md"
 scrub_identity_leaks < "$YI"  > "$OUT/_yi.md"
 # The judges also get each side's Round 1 answer, written before either side had seen
