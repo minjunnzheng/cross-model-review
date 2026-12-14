@@ -30,6 +30,11 @@ xreview start --label <short-name> <plan file>
 xreview start --label ui -i shot-desktop-1440.png -i shot-ipad-1024.png proposal.md
 ```
 
+For a panel (only with a roster the user chose — see [reviewer selection](reviewers.md)):
+```
+xreview start --label <short-name> --reviewers codex,grok,agy <plan file>
+```
+
 The command prints an absolute session directory. Copy it and either add
 `--session <that-directory>` to every later command or export
 `XREVIEW_SESSION=<that-directory>`. Never guess a session through a shared
@@ -72,12 +77,15 @@ EOF
 ```
 `xreview round` attaches the plan file's diff automatically, so you do not need to re-paste the full text.
 
+In a panel, one reply answers every reviewer: go through each reviewer's findings, label them by reviewer (`A1`, `B2` …), and give each one its exit (fix or push back). When two reviewers contradict each other, say which side you take and why, with evidence; the next round shows each reviewer the others' findings. If the round reports a reviewer as failed, run `xreview round --session <dir> --retry` before anything else — it re-sends that round to the failed reviewers only.
+
 ### 4. Converge
 Repeat steps 2–3 until the verdict is PASS.
 
-**Handling a real deadlock**: the same dispute runs 3 rounds in a row with neither side giving ground and both sides giving concrete reasons -> stop, and hand the user one sentence for each side to decide on. **That is the only legitimate exit** — do not fake consensus to end it.
+**Handling a real deadlock**: the same dispute runs 3 rounds in a row with neither side giving ground and both sides giving concrete reasons -> stop, and hand the user one sentence for each side to decide on. **That is the only legitimate exit** — do not fake consensus to end it. In a panel this also holds for a single dissenting reviewer: it cannot be outvoted or removed, so a deadlock with one reviewer goes to the user the same way.
 
 ### 5. Stamp
 ```
 xreview stamp --session <dir>
 ```
+A panel stamps only when every reviewer passed the same round.

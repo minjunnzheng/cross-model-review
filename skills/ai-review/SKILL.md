@@ -19,6 +19,7 @@ ai-review -q draft.md       # quick: single reviewer, one pass, about a minute
 ai-review -q codex draft.md # quick with codex as the reviewer (claude is the default)
 ai-review -q agy draft.md   # quick with agy (Antigravity CLI, a Gemini model) as the reviewer
 ai-review - < draft.md      # read from stdin
+ai-review --models claude,codex,grok draft.md   # panel: see below
 ```
 
 Every run writes `usage.tsv` in its run directory: one row per model call with
@@ -45,6 +46,32 @@ exceed the size of the draft and the replies.
    criticism invented to look useful; the rebuttal round exists to filter exactly
    that, marking each finding upheld / overstated / rejected. Without it the
    revised draft chases noise and gets worse.
+
+## Panel mode (more than two models, opt-in)
+
+`--models ENGINE[:MODEL],ENGINE[:MODEL]…` (or `AI_REVIEW_MODELS`; the flag wins)
+spreads the same pipeline over 2–4 engines from `claude`, `codex`, `grok` and
+`agy`, each at most once:
+
+- The four lenses go round-robin over the roster in the order logic, fact,
+  style, reader (with `claude,codex` that is the default assignment).
+- Every engine is one checker: A, B, C, D in roster order (`verify-a.md` …).
+  The editor deletes only findings every usable checker rejected and keeps any
+  finding at least one upheld; conflicts and "overstated" are kept one severity
+  lower and tagged ⚖️. The per-lens tally gets one column per checker.
+- **The first engine in the roster is the editor.**
+- A missing CLI for a named engine stops the run before any call; a Claude
+  model behind agy is refused.
+
+**Who picks the roster.** The default claude + codex run never asks. When the
+user asks for several models, a panel, or "more than two models", **first ask
+the user which engines (and, optionally, which models) to use for this run** —
+with the harness's question or selection tool if it has one, in plain text
+otherwise — offering only engines whose CLI is installed (`command -v claude
+codex grok agy`; grok may also be at `~/.grok/bin/grok`), and which one should
+edit. **Do not pick the roster yourself, and do not reuse a roster from an
+earlier run.** Then pass the answer as `--models`. Cost grows with the roster:
+each extra engine adds a checker call that carries the draft and every finding.
 
 Output language follows `AI_LANG` (or `AI_REVIEW_LANG`), English by default.
 Quotes from the original keep the language they were written in.

@@ -10,7 +10,7 @@ claude plugin validate .
 git diff --check
 ```
 
-The smoke suite uses a fake `claude` reviewer CLI (`tests/fixtures/claude`, driven by `FAKE_REVIEW_MODE`) and an isolated temporary `HOME`. It prints the scratch directory and leaves it for inspection. There is no fake `codex` or `grok` yet, so the non-claude reviewer paths are exercised only by real use.
+The smoke suite uses fake model CLIs in `tests/fixtures/` (`claude`, `grok`, `agy`, and `ai-review-codex/codex`, driven by `FAKE_*` variables) and an isolated temporary `HOME`. The panel tests also remove every real model CLI from `PATH`. The suite prints the scratch directory and leaves it for inspection. The fakes reproduce each CLI's output shape as last verified; real CLI changes are caught only by real use.
 
 ## Change rules
 

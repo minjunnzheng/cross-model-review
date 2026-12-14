@@ -28,6 +28,7 @@ Once review is in scope and authorized, carry out the required work without aski
 ## Choose an operation
 
 - **Start, resume, resolve findings, or stamp a review:** read [review loop](references/review-loop.md). When starting, also read [reviewer selection](references/reviewers.md); the reviewer must be from a different family. Reuse the existing session for subsequent rounds.
+- **The user asks for several reviewers, a panel, or "more than two models":** read the panel section of [reviewer selection](references/reviewers.md) first. Ask the user which engines to use before starting; never choose the panel yourself. The default single reviewer never asks.
 - **Inspect status:** run `xreview status --session <known-directory>`. Read [command reference](references/commands.md) only for logs, checks or configuration options. A status request does not start a review.
 - **An actual xreview-guard block or guard configuration request:** read [guard behavior](references/guard.md). Do not disable or bypass it to complete an unrelated task.
 - **Visual review:** the review loop requires screenshots of the relevant rendered states before requesting a verdict.
@@ -39,6 +40,7 @@ If your environment runs cross-model CLIs through a wrapper (for example one tha
 1. **The same reviewer thread throughout.** A reviewer that cold-starts every round keeps inventing new small defects, so you never finish fixing -> over-engineering. The same thread remembers what it said last round: round 1 finds the real problems, later rounds sign off on your fixes, and that is what converges. `xreview round` resumes that same thread — do not bypass it.
 2. **No round limit.** A limit forces the worst outcome: on the last round the reviewer pretends there is nothing wrong just to end it. There is exactly one pass criterion — **consensus**.
 3. **The marker is the handshake.** Only a PASS can be stamped; `xreview stamp` refuses every non-PASS verdict and has no force override. The marker is bound to the exact reviewed snapshot, so editing the target after PASS requires another round.
+4. **A panel is unanimous.** With `--reviewers`, every reviewer must PASS the same round before `stamp` works. There is no majority rule, no override, and no way to drop a reviewer who disagrees — answer the dissent by fixing the plan or pushing back with evidence.
 
 ## How to report to the user
 
@@ -48,11 +50,17 @@ Summarize each round without pasting the full transcript. One line per round:
 Round N: X findings -> Y fixed, Z pushed back, W unresolved
 ```
 
+For a panel, still one line per round, with every reviewer's verdict in it:
+
+```
+Round N: A codex CHANGES (2), B grok PASS, C agy FAILED -> retried: PASS; X findings -> Y fixed, Z pushed back, W unresolved
+```
+
 At the end report: total rounds, which substantive things actually changed (<=5 items), and where it was stamped. Only use `xreview log` when the user wants the details.
 
 ## Cost
 
-Use the token usage reported by the actual CLI run. Cost and elapsed time depend on the model, reviewed material, caching and number of rounds; do not quote a fixed per-round estimate. Keep the review material focused on the consequential decision.
+Use the token usage reported by the actual CLI run. Cost and elapsed time depend on the model, reviewed material, caching and number of rounds; do not quote a fixed per-round estimate. Keep the review material focused on the consequential decision. A panel multiplies the cost by the number of reviewers, every round, and its later-round prompts also carry the other reviewers' replies.
 
 ## Division of labour with the sibling tools
 

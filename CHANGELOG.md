@@ -13,6 +13,10 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 - xreview: the review loop asks the plan file to keep evidence apart from inference, to list what the reviewer cannot see, and pushbacks to quote evidence.
 - xreview: `--reviewer agy[:MODEL]` adds the Antigravity CLI (Gemini models, default `gemini-4-neon-high`, `XREVIEW_AGY_MODEL`) as a reviewer engine. It reviews read-only in one resumed conversation; Claude models behind agy are refused.
 - ai-review: `-q agy` runs quick mode with agy as the single reviewer (`AI_REVIEW_AGY_MODEL`); its usage is recorded in `usage.tsv`. The full run still uses claude and codex only.
+- Panel mode, opt-in in all three tools with the same roster syntax (`ENGINE[:MODEL]`, 2–4 of claude / codex / grok / agy, each once; a missing CLI stops the run before any call). The default two-family runs are unchanged.
+- ai-duel: `--models LIST` (`AI_DUEL_MODELS`) — every contestant answers cold, critiques all the other answers (anonymised, shuffled) and judges blind under random labels X/Y/Z/W; ✅ independent consensus needs ≥2 sides in Round 1. Failed contestants are named and dropped while two remain. `-q grok` / `-q agy` for quick follow-ups.
+- ai-review: `--models LIST` (`AI_REVIEW_MODELS`) — lenses round-robin over the roster, one checker per engine (`verify-a` … `verify-d`) in the tally, the first engine edits. New `run_grok` with usage accounting.
+- xreview: `start --reviewers LIST` (`XREVIEW_REVIEWERS`) — one thread per reviewer, later rounds carry the other reviewers' findings anonymised, and the session is PASS only when every reviewer passed the same round (no majority, no override, no way to drop a reviewer). `round --retry` re-sends the current round to failed reviewers only. The panel marker lists every reviewer and thread joined by `+`. grok is found in `~/.grok/bin` when not on PATH.
 - ai-duel: the agy neutral judge defaults to `gemini-4-neon-high` (the old default model name no longer exists), is pinned to agy's Default permission mode, and is skipped with a warning when `AI_DUEL_AGY_MODEL` names a Claude model.
 
 ## [1.0.0] - 2026-08-27

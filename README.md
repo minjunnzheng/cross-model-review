@@ -24,8 +24,8 @@ Code does not expand `~` there.
 | Item | What it does | Needs |
 |---|---|---|
 | `xreview` | Cross-model review loop: hand a plan to a different model family, exchange rounds in one persistent reviewer thread, stamp the exact reviewed snapshot only on consensus | **Two model families**: the reviewer (`codex` by default; `claude` / `grok` / `agy` as alternatives) must differ from the author's. With only `claude` installed, a Claude Code session can review only via `XREVIEW_ALLOW_SELF=1` — which defeats the point |
-| `ai-duel` | Same question to two models, both cold, one peer-critique round, then a double-blind claim-level verdict | `claude` + `codex` for the full duel; `-q claude` / `-q codex` quick follow-up needs only the named CLI |
-| `ai-review` | Anti-flattery manuscript review: author anonymised, 4 lenses in parallel, rebuttal round, revised draft | `claude` + `codex` for the full run; `-q` quick mode needs only the named CLI (`claude` by default, or `-q codex` / `-q agy`) |
+| `ai-duel` | Same question to two models, both cold, one peer-critique round, then a double-blind claim-level verdict | `claude` + `codex` for the full duel; `-q claude` / `-q codex` / `-q grok` / `-q agy` quick follow-up needs only the named CLI; `--models` panel needs every CLI it names |
+| `ai-review` | Anti-flattery manuscript review: author anonymised, 4 lenses in parallel, rebuttal round, revised draft | `claude` + `codex` for the full run; `-q` quick mode needs only the named CLI (`claude` by default, or `-q codex` / `-q agy`); `--models` panel needs every CLI it names |
 | `hooks/xreview-guard.py` | Stop hook: refuses to let a Claude Code session finish while a plan file has no PASS marker. Inert until you drop a `.xreview-guard` file in a directory | Claude Code |
 
 ---
@@ -120,6 +120,44 @@ isolate them in two git worktrees instead.
 
 ---
 
+## Panel mode: more than two models
+
+Each tool can also run with a roster of 2–4 engines that you name for that run.
+Nothing changes unless you pass one — the default is still two families, and
+no engine joins because its CLI happens to be installed.
+
+| Tool | Roster | What changes |
+|---|---|---|
+| `ai-duel` | `--models claude,codex,grok "question"` (`AI_DUEL_MODELS`) | every engine answers cold, then critiques all the others (anonymised, shuffled), then every contestant judges the final answers blind under random labels X/Y/Z/W; ✅ needs ≥2 sides in Round 1 |
+| `ai-review` | `--models claude,codex,grok draft.md` (`AI_REVIEW_MODELS`) | the four lenses go round-robin over the roster (logic, fact, style, reader); one checker per engine (A–D); the first engine is the editor |
+| `xreview` | `start --reviewers codex,grok,agy plan.md` (`XREVIEW_REVIEWERS`) | every reviewer keeps its own thread; later rounds carry the others' findings, anonymised; **stamp needs a PASS from every reviewer on the same round** |
+
+Roster syntax is the same everywhere: comma-separated `ENGINE[:MODEL]`, engines
+`claude`, `codex`, `grok`, `agy`, each at most once; the flag wins over the
+environment variable, and `:MODEL` wins over the per-engine model variable. An
+agy entry with a Claude model is refused (it would be a second Claude in
+disguise). A named engine whose CLI is missing stops the run before any model is
+called — the panel you asked for is never quietly shrunk. `grok` is also found
+in `~/.grok/bin/grok`.
+
+A contestant (ai-duel), lens or checker (ai-review) that returns nothing is
+named on stderr and dropped while enough remain. An xreview reviewer that fails
+leaves the round incomplete instead: `xreview round --session DIR --retry`
+re-sends that round to the failed reviewers only, and the next round waits until
+every reviewer has answered. A panel session cannot lose a reviewer — there is
+no majority rule and no override. Its marker lists every reviewer and thread:
+
+```
+<!-- XREVIEW-PASS reviewer=codex/<model>+grok/grok-4.7+agy/gemini-4-neon-high date=… rounds=2 thread=<t1>+<t2>+<t3> sha256=… sep=0 -->
+```
+
+Cost grows with the roster — every engine is a full participant in every
+round. The skills tell an agent to ask you for the roster each time a panel is
+requested, offering only installed engines, and never to choose or reuse one
+itself.
+
+---
+
 ## Output language
 
 The three tools answer in **English by default**. To switch, set
@@ -189,9 +227,9 @@ So each stage has an acceptance test rather than an existence test:
 | `ai-review` lens | the output carries the verdict line the charter demands |
 | `ai-review` checker | it actually marks findings upheld / overstated / rejected |
 | `ai-review` editor | the final report carries a verdict |
-| `ai-duel` contestant | a real answer arrived from both sides (a duel needs two) |
+| `ai-duel` contestant | a real answer arrived from both sides (a duel needs two; a panel continues while two remain) |
 | `ai-duel` judge | at least two judges returned a verdict |
-| `xreview` round | the reviewer exits successfully, returns a thread, and ends with an exact verdict sentinel |
+| `xreview` round | the reviewer exits successfully, returns a thread, and ends with an exact verdict sentinel (in a panel: each reviewer, separately; a failed one is retried with `--retry`) |
 
 Whatever fails is named on stderr and the artifacts stay on disk. `xreview`
 prints the last 20 lines of raw output and stderr, marks the run failed, and
@@ -218,6 +256,8 @@ consequence:
 - With `AI_DUEL_NEUTRAL` set, that transcript is then sent to a
   **third-party provider** (xAI or Google) for the neutral verdict. This
   is the reason the neutral judge is opt-in rather than auto-detected.
+- A panel (`--models`, `--reviewers`) sends the material to every provider
+  in the roster, and later rounds pass each one's output to the others.
 
 If you work with material that must not leave your machine, run these
 tools from a directory that does not contain it, and leave
@@ -243,7 +283,8 @@ terminal) fails open. Force self-review with `XREVIEW_ALLOW_SELF=1`.
 Pick the engine once, at `start`, as `--reviewer ENGINE[:MODEL]` —
 `xreview start --reviewer grok:grok-4.6 plan.md` (`XREVIEW_REVIEWER`
 works too; the flag wins). The engine and model are pinned into the
-session, so `round` and `stamp` need nothing set. Model precedence:
+session, so `round` and `stamp` need nothing set. For several reviewers at
+once, see [Panel mode](#panel-mode-more-than-two-models). Model precedence:
 `-m MODEL`, then the `:MODEL` half of `--reviewer`, then
 `XREVIEW_CODEX_MODEL` / `XREVIEW_CLAUDE_MODEL` / `XREVIEW_GROK_MODEL` /
 `XREVIEW_AGY_MODEL`.
@@ -259,6 +300,8 @@ How a spec resolves:
 | `--reviewer agy` | agy | gemini-4-neon-high |
 | `--reviewer agy:gemini-4-neon-xhigh` | agy | gemini-4-neon-xhigh |
 | `--reviewer codex -m gpt-5.3-codex-spark` | codex | gpt-5.3-codex-spark (`-m` wins over `:MODEL`) |
+| `--reviewers codex,grok:grok-4.6` | panel: codex and grok, both must PASS | codex's own default; grok-4.6 (`-m` is refused) |
+| `--reviewers claude:opus` | claude (one entry = `--reviewer`) | opus |
 
 The resolved engine and model are recorded in the session `meta` and in the
 final `XREVIEW-PASS` marker (`reviewer=<engine>/<model>`), so a stamped plan
@@ -378,7 +421,7 @@ is an intention; the gate lives in the harness.
   anywhere `env` can find a `python3`.
 - **ai-duel's neutral third-party judge is off by default.** It is
   Claude against Codex unless you set `AI_DUEL_NEUTRAL` and have the
-  corresponding CLI on PATH. Auto-detection was deliberately removed:
+  corresponding CLI on PATH, or name a panel with `--models`. Auto-detection was deliberately removed:
   which provider receives the full text of your question should be a
   decision you made on purpose.
 - **Quota**: a multi-round xreview is expensive. Reserve it for plans

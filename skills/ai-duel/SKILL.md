@@ -1,6 +1,6 @@
 ---
 name: ai-duel
-description: "One-shot cross-model comparison: two cold answers, peer critique, then a blind claim-level verdict. Use when the user explicitly requests a second model, second opinion or ai-duel, or when an unresolved major architecture or scientific-method decision warrants independent alternatives. Ordinary comparisons such as \"which approach is better\" and routine local design choices do not trigger a duel by themselves. Use xreview to revise an existing proposal to consensus; use direct sources for factual or literature lookup."
+description: "One-shot cross-model comparison: two cold answers (or a user-chosen panel of up to four models), peer critique, then a blind claim-level verdict. Use when the user explicitly requests a second model, second opinion or ai-duel, or when an unresolved major architecture or scientific-method decision warrants independent alternatives. Ordinary comparisons such as \"which approach is better\" and routine local design choices do not trigger a duel by themselves. Use xreview to revise an existing proposal to consensus; use direct sources for factual or literature lookup."
 ---
 
 # ai-duel — one-shot cross-model verdict
@@ -26,6 +26,8 @@ Use xreview when a concrete proposal needs revision to consensus, before an expe
 ai-duel "the full question"     # full three rounds: independent answers → critique → blind verdict
 ai-duel -c "follow-up"          # carry the previous duel's conclusion in as background
 ai-duel -q claude "follow-up"   # quick: ask one model, take its answer, skip critique and verdict
+                                # (-q codex / -q grok / -q agy name another single model)
+ai-duel --models claude,codex,grok "the full question"   # panel: see below
 ```
 
 **The question must carry its own context.** Both models start cold and cannot
@@ -58,10 +60,40 @@ models each answering something they imagined.
 
 Output language follows `AI_LANG` (or `AI_DUEL_LANG`), English by default.
 
+## Panel mode (more than two models, opt-in)
+
+`--models ENGINE[:MODEL],ENGINE[:MODEL]…` (or `AI_DUEL_MODELS`; the flag wins)
+runs the same three rounds with 2–4 contestants from `claude`, `codex`, `grok`
+and `agy` (Gemini via Antigravity), each at most once. Every contestant answers
+cold; each then reads all the other answers, anonymised and shuffled, and
+revises; the final answers get random labels X/Y/Z/W and every contestant judges
+blind. Only a claim at least two sides made in Round 1 counts as ✅ independent
+consensus, with its count out of N. A contestant that returns nothing is named
+and dropped, and the run continues while two remain. A missing CLI for a named
+engine stops the run before any call. `:MODEL` overrides the per-engine
+`AI_DUEL_*_MODEL` variable; a Claude model behind agy is refused.
+`AI_DUEL_NEUTRAL` still adds a neutral judge, but only for an engine that is not
+competing; a contestant judges as a contestant.
+
+**Who picks the roster.** The two-model default never asks — run it as is.
+When the user asks for several models, a panel, or "more than two models",
+**first ask the user which engines (and, optionally, which models) to use for
+this run** — with the harness's question or selection tool if it has one, in
+plain text otherwise. Offer only engines whose CLI is installed (`command -v
+claude codex grok agy`; grok may also be at `~/.grok/bin/grok`). **Do not pick
+the roster yourself, and do not reuse a roster from an earlier run** — which
+providers receive the question is the user's decision, every time. Then pass
+the answer as `--models`.
+
+Cost and wall time grow with the roster: every contestant makes three calls
+(answer, critique, verdict), and each Round 2 and Round 3 prompt carries all the
+other answers.
+
 ## Reporting back
 
-One line per round, no full transcripts. Finish with the verdict, where the two
-sides genuinely disagreed, and which claims the verdict turned on. Working files
+One line per round, no full transcripts. Finish with the verdict, where the
+sides genuinely disagreed, and which claims the verdict turned on. For a panel,
+say which contestants took part and name any that dropped out. Working files
 land in `.ai-duel/<timestamp>/` under the current directory; the script prints the
 path, so point the user there if they want detail.
 
