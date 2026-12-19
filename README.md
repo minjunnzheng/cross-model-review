@@ -279,6 +279,24 @@ Question:
 | `started`, `updated`, `wait_until` | ISO 8601 timestamps; `wait_until` is set only while `waiting` |
 | `final` | path of `final.md` once the run has ended |
 
+**Finding runs**: a viewer does not need to know where a run was started. Every
+roundtable, new or resumed, registers itself in
+`${XDG_CACHE_HOME:-~/.cache}/ai-duel/roundtable/<run id>.json` (a relative
+`XDG_CACHE_HOME` is ignored) and replaces that entry by rename with every change of
+`state.json`, so a list of runs needs one small read per run:
+
+```json
+{"version": 1, "id": "20261219-213000-4242-1234", "run_dir": "/abs/path/.ai-duel/20261219-213000-4242-1234",
+ "cwd": "/abs/path", "question_head": "first 80 characters of the question…",
+ "status": "waiting", "round": 2, "max_rounds": 4, "pid": 4242,
+ "started": "2026-12-19T21:30:00+0800", "updated": "2026-12-19T21:41:12+0800"}
+```
+
+`status` and `round` mirror `state.json`; read `state.json` in `run_dir` for the rest.
+The script never removes entries (a finished run stays listed with its last status;
+filter on `status`), and an entry whose `run_dir` is gone is stale. A registry it
+cannot write only prints a warning; the run goes on.
+
 ---
 
 ## Output language

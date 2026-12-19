@@ -36,7 +36,7 @@ RTENV=()
 rt() {
   local c="$1"; shift; mkdir -p "$SCRATCH/$c"
   (cd "$SCRATCH/$c" && env -u AI_DUEL_NEUTRAL -u AI_DUEL_MODELS -u AI_DUEL_CONTEXT_FILE \
-     -u AI_DUEL_RT_ROUNDS -u AI_DUEL_RT_WAIT -u AI_DUEL_RT_MAX_BYTES \
+     -u AI_DUEL_RT_ROUNDS -u AI_DUEL_RT_WAIT -u AI_DUEL_RT_MAX_BYTES -u XDG_CACHE_HOME \
      HOME="$SCRATCH/home" PATH="$BIN:$SAFE_PATH" AI_DUEL_VAULT="$SCRATCH/no-vault" \
      FAKE_RT_LOG="$SCRATCH/$c.log" "${RTENV[@]}" "$ROOT/bin/ai-duel" --roundtable "$@") >> "$SCRATCH/$c.out" 2>&1
 }
@@ -72,6 +72,12 @@ names_absent() {  # names_absent <file…>: no engine name in any of them
   done
   return 0
 }
+reg() {  # reg <registry dir> <run dir> <key>: one value of the run's registry entry
+  python3 -I -c 'import json, os, sys
+v = json.load(open(os.path.join(sys.argv[1], os.path.basename(sys.argv[2]) + ".json"), encoding="utf-8")).get(sys.argv[3])
+print("" if v is None else v)' "$1" "$2" "$3"
+}
+REG="$SCRATCH/home/.cache/ai-duel/roundtable"
 label_of() {  # label_of <run dir> <engine>
   sed -n "s/^label\.\(.*\)=$2\$/\1/p" "$1/_roundtable.conf"
 }
@@ -112,6 +118,33 @@ grep -q '^# Round 3$' "$D/transcript.md" && grep -q '^## 甲$' "$D/transcript.md
 grep -q '# Judge C: ' "$D/final.md" && grep -q 'adopted later' "$D/judge-claude.prompt" || fail "no blind verdict after convergence"
 grep -qE '^X=[A-Za-z]+, Y=[A-Za-z]+, Z=[A-Za-z]+$' "$D/_judge-mapping.txt" || fail "judge mapping"
 pass "roundtable converges, labels stay put across rounds, no engine name reaches a prompt"
+
+# ── The registry: one entry per run under ~/.cache/ai-duel/roundtable ──
+[[ -f "$REG/${D:t}.json" ]] || fail "registry: no entry for ${D:t} in $REG"
+[[ "$(reg "$REG" "$D" run_dir)" == "$D" && "$(reg "$REG" "$D" status)" == converged \
+   && "$(reg "$REG" "$D" round)" == 3 && "$(reg "$REG" "$D" max_rounds)" == 4 \
+   && "$(reg "$REG" "$D" question_head)" == "Should the migration take a lock?" \
+   && "$(reg "$REG" "$D" cwd)" == "$SCRATCH/conv" ]] || fail "registry entry content: $(cat "$REG/${D:t}.json")"
+[[ "$(reg "$REG" "$D" started)" == "$(st "$D" started)" && -n "$(reg "$REG" "$D" updated)" ]] || fail "registry: started/updated"
+[[ -z "$(print -r -- "$REG"/.entry.*(N))" ]] || fail "registry: temp files left behind"
+LONGQ="Lock or not: ${(l:120::x:)${:-}} end of the question"
+RTENV=(XDG_CACHE_HOME="$SCRATCH/xdg")
+rt regx --models claude,codex --rounds 2 --no-pause --no-judge "$LONGQ" || fail "XDG_CACHE_HOME run failed"
+D="$(run_dir regx)"
+q="$(reg "$SCRATCH/xdg/ai-duel/roundtable" "$D" question_head)"
+[[ "$q" == "${LONGQ[1,80]}…" ]] || fail "registry: XDG_CACHE_HOME not used, or the question head is not cut at 80 characters: $q"
+[[ ! -e "$REG/${D:t}.json" ]] || fail "registry: written under ~/.cache although XDG_CACHE_HOME was set"
+RTENV=(XDG_CACHE_HOME="relative/cache")
+rt regrel --models claude,codex --rounds 2 --no-pause --no-judge "q relative" || fail "relative XDG_CACHE_HOME run failed"
+D="$(run_dir regrel)"
+[[ -f "$REG/${D:t}.json" && ! -e "$SCRATCH/regrel/relative" ]] || fail "registry: a relative XDG_CACHE_HOME was not ignored"
+print -r -- "not a directory" > "$SCRATCH/xdg-file"
+RTENV=(XDG_CACHE_HOME="$SCRATCH/xdg-file")
+rt regbad --models claude,codex --rounds 2 --no-pause --no-judge "q unwritable" || fail "an unwritable registry stopped the run: $(tail -3 "$SCRATCH/regbad.out")"
+D="$(run_dir regbad)"
+[[ "$(st "$D" status)" == done ]] && grep -q 'registry not updated' "$SCRATCH/regbad.out" || fail "unwritable registry: no warning, or the run did not finish"
+RTENV=()
+pass "every run registers itself (XDG_CACHE_HOME honoured, relative ignored, question cut at 80, unwritable registry only warns)"
 
 # ── Round cap ──────────────────────────────────────────────────────────
 RTENV=()
@@ -213,9 +246,11 @@ grep -q 'already ended' "$SCRATCH/tmo.out" || fail "finished resume: wrong messa
 # A control.json written while nobody was listening is the move a plain --resume makes.
 rt tmo2 --models claude,codex --wait 1 "Should the migration take a lock?" || fail "second timed-out run failed"
 D="$(run_dir tmo2)"
+[[ "$(reg "$REG" "$D" status)" == paused ]] || fail "registry: a paused run is not listed as paused"
 ctl "$D" '{"action":"stop","judge":false}'
 rt tmo2 --resume "$D" || fail "resume with a waiting control.json failed"
 [[ "$(st "$D" status)" == stopped && "$(st "$D" round)" == 1 && -e "$D/control-1.json" ]] || fail "resume did not take the waiting control.json"
+[[ "$(reg "$REG" "$D" status)" == stopped && "$(reg "$REG" "$D" run_dir)" == "$D" ]] || fail "registry: a resumed run did not update its entry ($(reg "$REG" "$D" status))"
 pass "timeout pauses cleanly; --resume goes on with --say, or with the control.json left behind"
 
 # ── Size guard ─────────────────────────────────────────────────────────
