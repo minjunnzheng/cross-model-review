@@ -28,6 +28,8 @@ ai-duel -c "follow-up"          # carry the previous duel's conclusion in as bac
 ai-duel -q claude "follow-up"   # quick: ask one model, take its answer, skip critique and verdict
                                 # (-q codex / -q grok / -q agy name another single model)
 ai-duel --models claude,codex,grok "the full question"   # panel: see below
+ai-duel --roundtable --models claude,codex,grok "the full question"   # roundtable: see below
+ai-duel --roundtable --resume <run dir> [--say "…" | --stop]          # go on with a paused roundtable
 ```
 
 **The question must carry its own context.** Both models start cold and cannot
@@ -88,6 +90,34 @@ the answer as `--models`.
 Cost and wall time grow with the roster: every contestant makes three calls
 (answer, critique, verdict), and each Round 2 and Round 3 prompt carries all the
 other answers.
+
+## Roundtable mode (opt-in)
+
+`ai-duel --roundtable --models … "question"` (`--roundtable` first) replaces the
+single critique round with a discussion: Round 1 cold as usual, then rounds in
+which every participant speaks at once on the whole transcript, anonymised as
+甲/乙/丙/丁. Each reply must name what it changed and which argument convinced it,
+and ends with `STATUS: CONVERGED` or `STATUS: OPEN: …`. It stops when all converge,
+at `--rounds N` (default 4), or when the user stops it; then the blind verdict
+runs over the last answers against Round 1 (`--no-judge` skips it). The roster is
+asked for exactly as for a panel.
+
+The user holds the moderator's seat through `<run>/control.json`, which the
+script reads between rounds and, unless `--no-pause`, waits for (`--wait SEC`,
+default 1800). When the user asks you to pass something on, write it for them:
+`{"action":"continue"}`, `{"action":"say","text":"…"}` or `{"action":"stop"}`,
+written to `control.json.tmp` and renamed to `control.json`. **Write only what the
+user said; do not add your own moderator messages or continue on your own** — the
+seat is the user's. Run the command in the background and read `<run>/state.json`
+(`status`, `round`, `statuses`) and `<run>/transcript.md` to report progress; the
+script prints the run directory at the start. A run whose wait ran out is
+`paused`; continue it with `--resume <run dir>` (add `--say` / `--stop` as the
+user wants). If `state.json` shows `waiting` with reason `size`, the next round's
+prompt is over `AI_DUEL_RT_MAX_BYTES`: tell the user the size and let them decide.
+Formats are in the package README (Roundtable mode).
+
+Cost grows with every round: each one resends the whole transcript to every
+participant.
 
 ## Reporting back
 

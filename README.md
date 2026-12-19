@@ -158,6 +158,129 @@ itself.
 
 ---
 
+## Roundtable mode (ai-duel)
+
+`ai-duel --roundtable --models claude,codex,grok "question"` turns the panel's one
+critique round into a discussion you can sit in on. `--roundtable` must be the first
+argument; the roster rules are the panel's (2–4 engines, named every time).
+
+1. **Round 1**: every engine answers alone, all at once.
+2. **Round 2, 3, …**: all engines speak **at the same time** (no speaking order),
+   each reading the question plus the whole transcript so far. Speakers are
+   labelled 甲/乙/丙/丁, assigned at random once per run and kept for every round
+   (`_mapping.txt` holds the mapping; nothing a participant or a viewer reads
+   names an engine). Each reply has four parts — whose points it takes up, **what
+   it changed and which argument convinced it**, what is still open, its full
+   updated answer — and ends with `STATUS: CONVERGED` or `STATUS: OPEN: <points>`.
+   Naming the reason is required because a discussion pulls the sides together
+   whether or not anyone is right; a change with no named argument is herding.
+3. **End**: when every participant says CONVERGED in the same round, at the round
+   cap, or when you stop it. Then the panel's blind claim-level verdict runs over
+   the last answers, with the Round 1 answers beside them (on by default; see
+   below). `final.md` carries the mapping, the final answers and the verdicts, so
+   `ai-duel -c` can build on it.
+
+A participant that returns nothing leaves the table (named on stderr and in the
+transcript); the discussion goes on while two remain.
+
+| Option | Env | Default | Meaning |
+|---|---|---|---|
+| `--rounds N` | `AI_DUEL_RT_ROUNDS` | 4 | most rounds, Round 1 included (≥ 2) |
+| `--wait SEC` | `AI_DUEL_RT_WAIT` | 1800 | how long to wait for the moderator between rounds |
+| `--no-pause` / `--pause` | | pause | `--no-pause` does not wait, but still takes a `control.json` that is there |
+| `--no-judge` / `--judge` | | judge | skip / run the blind verdict at the end |
+| | `AI_DUEL_RT_MAX_BYTES` | 400000 | a round whose largest prompt is bigger waits for a go-ahead, even with `--no-pause` |
+| `--resume DIR` | | | go on with a paused run (with `--say "…"`, `--stop`, and the options above to change them) |
+
+The verdict is on by default because agreement reached in a discussion is the
+weakest kind: the verdict's origin column is what separates claims the sides made
+independently in Round 1 (✅) from claims one side took over during the
+discussion (🔁). Skip it only when you want the discussion itself.
+
+**Cost**: every round resends the whole transcript to every participant, so the
+prompt grows each round; the script prints the transcript size and the next
+prompt size every round, and the size cap above stops a runaway.
+
+### Your seat: `control.json`
+
+Between rounds the script looks for `<run>/control.json` and, unless
+`--no-pause`, waits for it. A file written while a round is still running is
+taken at the next boundary without waiting. Write `control.json.tmp` and rename
+it to `control.json` (a half-written file is read again a second later, then set
+aside as `control-<round>-bad.json`); only that exact name is read.
+
+```json
+{"action": "continue"}
+{"action": "say", "text": "Drop the cache question; focus on the lock scope."}
+{"action": "stop"}
+{"action": "stop", "judge": false}
+```
+
+`say` adds a **主持人** (moderator) message to the transcript after the current
+round and goes on; every participant sees it in the next round and is told to
+follow your directions about the discussion but to check your factual claims
+like anyone else's. `stop` ends the discussion and runs the verdict unless
+`"judge": false`. A file that has been read is renamed `control-<round>.json`
+(then `-2`, `-3`, …), so it is never applied twice.
+
+If nobody answers within `--wait`, the run exits 0 with state `paused`. Resume
+it with `ai-duel --roundtable --resume <run dir> [--say "…" | --stop]`; a plain
+`--resume` applies a `control.json` left in the run directory, or continues. A
+run that died (state `running` / `waiting` / `judging` with a dead pid) resumes
+the same way; a round that died midway re-asks only the participants that had
+not answered.
+
+### What a viewer reads
+
+`transcript.md` — rewritten after every round and after every moderator message,
+by rename (never half-written):
+
+```
+# Roundtable
+
+Question:
+
+<the question>
+
+---
+
+# Round 1
+
+## 甲
+
+<answer>
+
+## 乙
+
+<answer>
+
+# 主持人 (after round 1)
+
+<your message>
+
+# Round 2
+…
+```
+
+`state.json` — replaced by rename whenever anything changes:
+
+| Field | Meaning |
+|---|---|
+| `status` | `running` (a round is out), `waiting` (for `control.json`), `paused` (wait ran out; process gone), `judging`, then one of `converged`, `stopped`, `done` (round cap reached), or `failed` (fewer than two left) |
+| `reason` | for `waiting` / `paused`: `round` (between rounds) or `size` (the next prompt is over the cap) |
+| `outcome` | `converged`, `max_rounds`, `stopped`, `failed`, or null while the discussion goes on |
+| `round` | while `running`, the round in progress; otherwise the last finished round |
+| `max_rounds`, `labels`, `active`, `dropped` | the cap; every label; labels still speaking; labels that left |
+| `statuses` | `{"甲": {"2": "OPEN: lock scope", "3": "CONVERGED"}, …}` — each reply's STATUS line from round 2 on (`MISSING` if it had none, `DROPPED` if it failed) |
+| `transcript`, `transcript_bytes` | absolute path of `transcript.md` and its size |
+| `next_prompt_bytes`, `prompt_cap_bytes` | the largest prompt of the next round (once built) and the cap |
+| `control` | absolute path where `control.json` is read |
+| `pause`, `judge`, `pid` | the settings in force; the script's process id |
+| `started`, `updated`, `wait_until` | ISO 8601 timestamps; `wait_until` is set only while `waiting` |
+| `final` | path of `final.md` once the run has ended |
+
+---
+
 ## Output language
 
 The three tools answer in **English by default**. To switch, set
@@ -227,7 +350,7 @@ So each stage has an acceptance test rather than an existence test:
 | `ai-review` lens | the output carries the verdict line the charter demands |
 | `ai-review` checker | it actually marks findings upheld / overstated / rejected |
 | `ai-review` editor | the final report carries a verdict |
-| `ai-duel` contestant | a real answer arrived from both sides (a duel needs two; a panel continues while two remain) |
+| `ai-duel` contestant | a real answer arrived from both sides (a duel needs two; a panel or roundtable continues while two remain) |
 | `ai-duel` judge | at least two judges returned a verdict |
 | `xreview` round | the reviewer exits successfully, returns a thread, and ends with an exact verdict sentinel (in a panel: each reviewer, separately; a failed one is retried with `--retry`) |
 
