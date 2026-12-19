@@ -1,5 +1,5 @@
 #!/usr/bin/env zsh
-# Fake `codex exec --json -o <file> <prompt>` for the ai-review smoke tests:
+# Fake `codex exec --json -o <file> -` (prompt on stdin) for the ai-review smoke tests:
 # writes a review with a verdict line to the -o file and prints the JSONL events
 # codex 0.159 emits, including one turn.completed usage record.
 # Kept out of tests/fixtures/ itself so the xreview tests never see a codex on PATH.
@@ -8,20 +8,29 @@
 #   - xreview reviewer: `codex exec [resume <thread>] … --json -` with the prompt on stdin and
 #     no -o; prints the JSONL of one agent message whose verdict follows FAKE_CODEX_REVIEW
 #     (pass | changes | fail).
-#   - ai-duel: `codex exec … -o <file> <prompt>` without --json; writes a plain answer long
+#   - ai-duel: `codex exec … -o <file> -` without --json; writes a plain answer long
 #     enough to count, or fails when FAKE_CODEX_DUEL=fail.
+# Every caller passes `-` and feeds the prompt on stdin: Linux caps one argv string at
+# 128 KiB, so a long prompt passed as an argument never reaches the CLI. Anything else
+# as the last argument, or an empty stdin, fails here. FAKE_STDIN_LOG gets one line per
+# call: the prompt bytes read from stdin and the length of the longest argument.
 set -eu
 [[ -n "${FAKE_CALL_LOG:-}" ]] && print -r -- codex >> "$FAKE_CALL_LOG"
 out=""; json=0; resume=0
-prompt="${@[-1]}"
+[[ "${@[-1]}" == "-" ]] || { print -u2 -- "fake codex: prompt must come on stdin via '-', got an argument"; exit 2; }
+prompt="$(cat)"
+[[ -n "$prompt" ]] || { print -u2 -- 'fake codex: no prompt on stdin'; exit 2; }
+if [[ -n "${FAKE_STDIN_LOG:-}" ]]; then
+  argmax=0; for a in "$@"; do (( ${#a} > argmax )) && argmax=${#a}; done
+  print -r -- "codex stdin=$(print -rn -- "$prompt" | wc -c | tr -d ' ') argmax=$argmax" >> "$FAKE_STDIN_LOG"
+fi
 while (( $# )); do
   if [[ "$1" == "-o" ]]; then out="$2"; shift; fi
   [[ "$1" == "--json" ]] && json=1
   [[ "$1" == "resume" ]] && resume=1
   shift
 done
-if [[ -z "$out" && "$json" == 1 && "$prompt" == "-" ]]; then
-  cat > /dev/null
+if [[ -z "$out" && "$json" == 1 ]]; then
   case "${FAKE_CODEX_REVIEW:-pass}" in
     fail) print -u2 -- 'fake codex failure: usage limit reached'; exit 7 ;;
     changes) msg=$'[BLOCKER] fake codex finding\nVERDICT: CHANGES-REQUESTED' ;;

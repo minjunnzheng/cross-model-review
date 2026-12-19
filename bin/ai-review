@@ -188,15 +188,20 @@ capped() { perl -e 'alarm shift; exec @ARGV' "$TO" "$@"; }
 # (about 20–33k tokens, mostly cache), so these totals are larger than the
 # prompt and reply text alone. A call that died before reporting usage gets a
 # row of "?" so it is visible rather than silently missing from the sum.
-# stdin is closed on every call: `codex exec` otherwise waits for stdin when it
-# runs in the foreground (quick mode).
+# claude and codex get the prompt on stdin from <call>.prompt, never as an argument:
+# Linux caps a single argv string at 128 KiB (MAX_ARG_STRLEN), and a prompt that size
+# fails with "Argument list too long" before the CLI even starts. `claude -p` with no
+# prompt argument and `codex exec … -` read it from stdin at any size, so every call
+# takes this one path. stdin is never left open: `codex exec` otherwise waits for it
+# when it runs in the foreground (quick mode), so agy and grok keep it on /dev/null.
 USAGE="$OUT/usage.tsv"
 print -r -- $'call\tengine\tinput\tcache_write\tcache_read\toutput\treasoning\tseconds' > "$USAGE"
 usage_gap() { print -r -- "$1	$2	?	?	?	?	?	$3" >> "$USAGE" }
 
 run_claude() {  # $1 = call name, $2 = prompt
   local t0=$SECONDS
-  capped claude "${CLAUDE_FLAGS[@]}" --output-format json "$2" < /dev/null > "$OUT/$1.json" 2>> "$OUT/claude.err" || true
+  print -r -- "$2" > "$OUT/$1.prompt"
+  capped claude "${CLAUDE_FLAGS[@]}" --output-format json < "$OUT/$1.prompt" > "$OUT/$1.json" 2>> "$OUT/claude.err" || true
   jq -r '.result // empty' "$OUT/$1.json" > "$OUT/$1.md" 2> /dev/null || : > "$OUT/$1.md"
   local s=$(( SECONDS - t0 ))
   jq -er --arg c "$1" --arg s "$s" '.usage
@@ -208,7 +213,8 @@ run_claude() {  # $1 = call name, $2 = prompt
 
 run_codex() {  # $1 = call name, $2 = prompt
   local t0=$SECONDS
-  capped codex "${CODEX_FLAGS[@]}" --json -o "$OUT/$1.md" "$2" < /dev/null > "$OUT/$1.jsonl" 2>> "$OUT/codex.err" || true
+  print -r -- "$2" > "$OUT/$1.prompt"
+  capped codex "${CODEX_FLAGS[@]}" --json -o "$OUT/$1.md" - < "$OUT/$1.prompt" > "$OUT/$1.jsonl" 2>> "$OUT/codex.err" || true
   [[ -f "$OUT/$1.md" ]] || : > "$OUT/$1.md"
   # codex reports API failures (e.g. "429 Too Many Requests" when several codex
   # calls run at once) only inside the JSONL stream, while stderr holds nothing

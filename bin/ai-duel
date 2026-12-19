@@ -183,6 +183,14 @@ answered() { [[ -s "$1" ]] && [[ "$(wc -w < "$1" | tr -d ' ')" -ge 20 ]] }
 # prompt is passed as an argument, then warns on stderr. Three seconds per call adds
 # up across eight of them, and the warning is pure noise in the log.
 capped() { perl -e 'alarm shift; exec @ARGV' "$TO" "$@" < /dev/null; }
+# capped_in <prompt file> <cmd…>: the same cap, with the prompt fed on stdin from a file.
+# Linux caps a single argv string at 128 KiB (MAX_ARG_STRLEN), so a prompt passed as an
+# argument dies with "Argument list too long" once it reaches that size: a real 133 KB
+# Round 3 judge prompt never reached codex. `claude -p` with no prompt argument and
+# `codex exec … -` read the prompt from stdin at any size, and every prompt takes this
+# one path whatever its size. A file on stdin ends at EOF, so claude's 3 s wait does not
+# apply. The .prompt file stays in the run directory next to the answer it produced.
+capped_in() { local in="$1"; shift; perl -e 'alarm shift; exec @ARGV' "$TO" "$@" < "$in"; }
 
 # ── Neutral judge (not a contestant): off by default, only runs if you ask for it ──
 # By default the duel is Claude against Codex, nothing else. To add a third-party neutral
@@ -365,9 +373,10 @@ scrub_identity_leaks() {
 # returns 0 (the caller checks the file with answered()). Same guards as the fixed duel:
 # claude without session persistence, codex read-only, grok in its read-only sandbox with
 # writes and web tools removed, agy in its sandbox and pinned to its Default permission
-# mode. grok gets the prompt as a file, so a long Round 2/3 prompt is not limited by the
-# size of one argv string; agy only takes -p, so a very long prompt is handed to it as a
-# file path to read instead.
+# mode. No engine gets the prompt as one argv string, which Linux caps at 128 KiB: claude
+# and codex read it on stdin from <out>.prompt (capped_in), grok reads the same file with
+# --prompt-file; agy only takes -p, so a very long prompt is handed to it as a file path
+# to read instead.
 AGY_READ_GUARD='Tool limits for this run: you can read and search files, and nothing else. Do not run shell commands and do not write or edit files — this is a headless run, such a call is auto-denied and ends your turn at once with nothing delivered. Deliver your whole answer as your reply text.'
 AGY_TEXT_GUARD='You are a text-only judge: do not use any tool, do not read or write any file, do not run any command — this is a headless run, and a shell command or a file write is auto-denied and ends your turn with no verdict delivered. Output the full verdict directly as plain text.'
 panel_ask() {   # panel_ask <engine> <out.md> <prompt> [answer|judge]
@@ -375,10 +384,12 @@ panel_ask() {   # panel_ask <engine> <out.md> <prompt> [answer|judge]
   local -a f
   case "$e" in
     claude)
-      capped claude -p --no-session-persistence --model "$m" "$p" > "$out" 2> "$err" || true ;;
+      print -r -- "$p" > "$pf"
+      capped_in "$pf" claude -p --no-session-persistence --model "$m" > "$out" 2> "$err" || true ;;
     codex)
+      print -r -- "$p" > "$pf"
       f=(exec --ephemeral --skip-git-repo-check -s read-only); [[ -n "$m" ]] && f+=(-m "$m")
-      capped codex "${f[@]}" -o "$out" "$p" > /dev/null 2> "$err" || true ;;
+      capped_in "$pf" codex "${f[@]}" -o "$out" - > /dev/null 2> "$err" || true ;;
     grok)
       print -r -- "$p" > "$pf"
       # Real panel runs (2026-12-14) lost the grok judge three ways while it tested claims in
@@ -431,19 +442,18 @@ shuffled() {   # print the arguments in random order, one per line (Fisher–Yat
 # ── Quick follow-up mode: one AI answers directly, peer critique and verdict skipped ──
 if (( QUICK )); then
   echo "⚡ Quick follow-up (single AI: $QMODEL, skipping peer critique and verdict)…"
-  if [[ "$QMODEL" == "claude" ]]; then
-    capped claude "${CLAUDE_FLAGS[@]}" "$NOFLATTER
-
-$FULL" | tee "$OUT/answer.md" | sed 's/^/│Claude│ /'
-  elif [[ "$QMODEL" == "codex" ]]; then
-    capped codex "${CODEX_FLAGS[@]}" -o "$OUT/answer.md" "$NOFLATTER
-
-$FULL" > /dev/null 2> "$OUT/answer.err"
-    cat "$OUT/answer.md"
-  else
-    panel_ask "$QMODEL" "$OUT/answer.md" "$NOFLATTER
+  QPROMPT="$NOFLATTER
 
 $FULL"
+  if [[ "$QMODEL" == "claude" ]]; then
+    print -r -- "$QPROMPT" > "$OUT/answer.prompt"
+    capped_in "$OUT/answer.prompt" claude "${CLAUDE_FLAGS[@]}" | tee "$OUT/answer.md" | sed 's/^/│Claude│ /'
+  elif [[ "$QMODEL" == "codex" ]]; then
+    print -r -- "$QPROMPT" > "$OUT/answer.prompt"
+    capped_in "$OUT/answer.prompt" codex "${CODEX_FLAGS[@]}" -o "$OUT/answer.md" - > /dev/null 2> "$OUT/answer.err"
+    cat "$OUT/answer.md"
+  else
+    panel_ask "$QMODEL" "$OUT/answer.md" "$QPROMPT"
     if ! answered "$OUT/answer.md"; then
       print -u2 "✗ $QMODEL returned no usable answer (timed out after ${TO}s, out of quota, or the CLI failed)."
       [[ -s "$OUT/answer.err" ]] && { print -u2 "  answer.err (tail):"; tail -5 "$OUT/answer.err" | sed 's/^/    /' >&2; }
@@ -760,12 +770,12 @@ $LANG_RULE"
 fi
 
 echo "▶ Round 1: both sides answer independently…"
-capped claude "${CLAUDE_FLAGS[@]}" "$NOFLATTER
+print -r -- "$NOFLATTER
 
-$FULL" | tee "$OUT/claude-1.md" | sed 's/^/│Claude│ /' &
-capped codex  "${CODEX_FLAGS[@]}" -o "$OUT/codex-1.md" "$NOFLATTER
-
-$FULL" > /dev/null 2> "$OUT/codex-1.err" &
+$FULL" > "$OUT/claude-1.prompt"
+cp "$OUT/claude-1.prompt" "$OUT/codex-1.prompt"
+capped_in "$OUT/claude-1.prompt" claude "${CLAUDE_FLAGS[@]}" | tee "$OUT/claude-1.md" | sed 's/^/│Claude│ /' &
+capped_in "$OUT/codex-1.prompt" codex "${CODEX_FLAGS[@]}" -o "$OUT/codex-1.md" - > /dev/null 2> "$OUT/codex-1.err" &
 wait
 
 # A duel needs two answers. If either side returned nothing — timed out, out of
@@ -788,7 +798,7 @@ if (( ${#MISSING} )); then
 fi
 
 echo "▶ Round 2: each side reads the other answer, names the blind spots, and improves…"
-capped claude "${CLAUDE_FLAGS[@]}" "$NOFLATTER
+print -r -- "$NOFLATTER
 
 Original question:
 $FULL
@@ -796,9 +806,10 @@ $FULL
 Below is another, anonymous answer. Point out its errors, blind spots and omissions directly — do not open by saying what it got right — then give your **improved final answer**.
 Do not guess or mention which model wrote it; discuss only the content itself:
 
-$(cat "$OUT/codex-1.md")" | tee "$OUT/claude-2.md" | sed 's/^/│Claude│ /' &
+$(cat "$OUT/codex-1.md")" > "$OUT/claude-2.prompt"
+capped_in "$OUT/claude-2.prompt" claude "${CLAUDE_FLAGS[@]}" | tee "$OUT/claude-2.md" | sed 's/^/│Claude│ /' &
 
-capped codex "${CODEX_FLAGS[@]}" -o "$OUT/codex-2.md" "$NOFLATTER
+print -r -- "$NOFLATTER
 
 Original question:
 $FULL
@@ -806,7 +817,8 @@ $FULL
 Below is another, anonymous answer. Point out its errors, blind spots and omissions directly — do not open by saying what it got right — then give your **improved final answer**.
 Do not guess or mention which model wrote it; discuss only the content itself:
 
-$(cat "$OUT/claude-1.md")" > /dev/null 2> "$OUT/codex-2.err" &
+$(cat "$OUT/claude-1.md")" > "$OUT/codex-2.prompt"
+capped_in "$OUT/codex-2.prompt" codex "${CODEX_FLAGS[@]}" -o "$OUT/codex-2.md" - > /dev/null 2> "$OUT/codex-2.err" &
 wait
 
 JUDGES="Claude, Codex"
@@ -881,8 +893,10 @@ JP_NEUTRAL="$(judge_prompt 'Both answers were written by other AIs; you are a ne
 
 # Every judge blind-reviews independently, in parallel: the contestant judges plus whichever
 # neutral judges are available.
-capped claude "${CLAUDE_FLAGS[@]}" "$JP_SELF" | tee "$OUT/judge-claude.md" | sed 's/^/│Claude│ /' &
-capped codex  "${CODEX_FLAGS[@]}" -o "$OUT/judge-codex.md" "$JP_SELF" > /dev/null 2> "$OUT/judge-codex.err" &
+print -r -- "$JP_SELF" > "$OUT/judge-claude.prompt"
+cp "$OUT/judge-claude.prompt" "$OUT/judge-codex.prompt"
+capped_in "$OUT/judge-claude.prompt" claude "${CLAUDE_FLAGS[@]}" | tee "$OUT/judge-claude.md" | sed 's/^/│Claude│ /' &
+capped_in "$OUT/judge-codex.prompt" codex "${CODEX_FLAGS[@]}" -o "$OUT/judge-codex.md" - > /dev/null 2> "$OUT/judge-codex.err" &
 if (( GROK_ON )); then grok_judge "$JP_NEUTRAL" > "$OUT/judge-grok.md" & fi
 if (( AGY_ON ));  then agy_judge  "$JP_NEUTRAL" > "$OUT/judge-agy.md" & fi
 wait
