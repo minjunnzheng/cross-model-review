@@ -1,0 +1,61 @@
+#!/usr/bin/env zsh
+# Fake model CLI for the ai-duel roundtable tests, linked as claude, codex, grok and agy
+# (the engine is the name it was called by). It takes the prompt the way each real CLI
+# is fed by ai-duel: claude and codex on stdin (codex writes to its -o file), grok from
+# --prompt-file, agy from -p or from the file that -p tells it to read.
+#   FAKE_RT_LOG          one line per call: "<engine> round=<n|judge> start=<t> end=<t>"
+#   FAKE_RT_SLEEP        seconds to sleep before answering (to see calls overlap)
+#   FAKE_RT_CONVERGE_AT  from this round on, reply STATUS: CONVERGED (default: never)
+#   FAKE_RT_FAIL         engine name that returns nothing from round 2 on
+# The reply names its own engine in a form scrub_identity_leaks removes ("Grok answer"),
+# so a test can see that no name reaches the other participants.
+set -eu
+zmodload zsh/datetime
+engine="${0:t}"; t0=$EPOCHREALTIME
+out=""; prompt=""
+case "$engine" in
+  claude) prompt="$(cat)" ;;
+  codex)
+    prompt="$(cat)"
+    while (( $# )); do [[ "$1" == -o ]] && { out="$2"; shift; }; shift; done ;;
+  grok)
+    while (( $# )); do [[ "$1" == --prompt-file ]] && { prompt="$(cat "$2")"; shift; }; shift; done ;;
+  agy)
+    while (( $# )); do [[ "$1" == -p ]] && { prompt="$2"; shift; }; shift; done
+    if [[ "$prompt" == *'Your full instructions are in this file: '* ]]; then
+      prompt="$(cat "${${prompt#*Your full instructions are in this file: }%%$'\n'*}")"
+    fi ;;
+esac
+[[ -n "$prompt" ]] || { print -u2 "fake $engine: no prompt"; exit 2; }
+[[ -n "${FAKE_RT_SLEEP:-}" ]] && sleep "$FAKE_RT_SLEEP"
+if [[ "$prompt" == *'claim-level verdict'* ]]; then
+  round=judge
+  reply='| Claim | Supported by | Origin | Evidence level | Verdict | Basis |
+|---|---|---|---|---|---|
+| the lock is needed | all | R1 independent (X, Y) | reasoning only | uncertain | no test was run, so this stays a model consensus |'
+elif [[ "$prompt" =~ 'This is round ([0-9]+) of a roundtable' ]]; then
+  round="${match[1]}"
+  name="${(C)engine}"; [[ "$engine" == agy ]] && name=Gemini
+  if (( round >= 2 )) && [[ "${FAKE_RT_FAIL:-}" == "$engine" ]]; then
+    print -u2 "fake $engine: quota exhausted"; exit 7
+  fi
+  if (( round == 1 )); then
+    reply="The $name answer is that the migration needs a lock, because two writers can interleave between the read and the write and the second silently overwrites the first."
+  else
+    if (( round >= ${FAKE_RT_CONVERGE_AT:-999} )); then st='STATUS: CONVERGED'; else st='STATUS: OPEN: lock scope, retry policy'; fi
+    reply="### Responding to
+The other participants' point about interleaved writers is accepted.
+### What I changed and why
+Round $round: narrowed the lock to the write path, because the read-only path cannot lose an update.
+### Remaining disagreements
+Whether retries need backoff.
+### Updated answer
+The $name answer is that the migration needs a lock on the write path only, held across read and write.
+$st"
+  fi
+else
+  print -u2 "fake $engine: not a roundtable prompt"; exit 3
+fi
+if [[ -n "$out" ]]; then print -r -- "$reply" > "$out"; else print -r -- "$reply"; fi
+[[ -n "${FAKE_RT_LOG:-}" ]] && print -r -- "$engine round=$round start=$t0 end=$EPOCHREALTIME" >> "$FAKE_RT_LOG"
+exit 0

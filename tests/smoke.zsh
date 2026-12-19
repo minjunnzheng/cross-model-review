@@ -20,7 +20,11 @@ expect_fail() {
 print "scratch: $SCRATCH"
 
 # Static structure and syntax.
-zsh -n "$ROOT"/bin/xreview "$ROOT"/bin/ai-duel "$ROOT"/bin/ai-review "$ROOT/install.sh"
+# One file per zsh -n: given several, it checks the first and takes the rest as arguments.
+for f in "$ROOT"/bin/xreview "$ROOT"/bin/ai-duel "$ROOT"/bin/ai-review "$ROOT/install.sh" "$ROOT"/tests/*.zsh \
+         "$ROOT"/tests/fixtures/roundtable/engine; do
+  zsh -n "$f" || fail "zsh syntax error in ${f#$ROOT/}"
+done
 python3 -c 'import ast, pathlib, sys; ast.parse(pathlib.Path(sys.argv[1]).read_text())' "$ROOT/hooks/xreview-guard.py"
 for json in "$ROOT/.claude-plugin/plugin.json" "$ROOT/.claude-plugin/marketplace.json" "$ROOT/hooks/hooks.json"; do
   python3 -m json.tool "$json" > /dev/null
@@ -555,5 +559,10 @@ pass "xreview one-entry --reviewers and XREVIEW_REVIEWERS precedence"
 zsh "$ROOT/tests/argv-limit.zsh" > "$SCRATCH/argv-limit.out" 2>&1 \
   || fail "tests/argv-limit.zsh: $(tail -5 "$SCRATCH/argv-limit.out")"
 pass "prompts over 128 KiB reach every model call outside argv (tests/argv-limit.zsh)"
+
+# ai-duel --roundtable, with its own fake engine; also runs alone.
+zsh "$ROOT/tests/roundtable.zsh" > "$SCRATCH/roundtable.out" 2>&1 \
+  || fail "tests/roundtable.zsh: $(tail -5 "$SCRATCH/roundtable.out")"
+pass "ai-duel --roundtable: rounds, moderator control file, pause/resume, size guard (tests/roundtable.zsh)"
 
 print "PASS: all smoke tests"

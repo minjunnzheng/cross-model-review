@@ -22,12 +22,20 @@ usage() {
   print -u2 "       ai-duel --models claude,codex,grok \"question\""
   print -u2 "                                        # panel: 2–4 contestants ENGINE[:MODEL] (claude|codex|grok|agy, each once);"
   print -u2 "                                        # every one answers cold, critiques all the others, and judges blind"
+  print -u2 "       ai-duel --roundtable --models claude,codex,grok [--rounds N] [--no-pause] [--wait SEC] [--no-judge] \"question\""
+  print -u2 "                                        # roundtable: all answer alone, then every round all speak at once on the whole"
+  print -u2 "                                        # anonymous transcript (甲/乙/丙/丁) until each reports CONVERGED; blind verdict at the end."
+  print -u2 "                                        # Between rounds it waits for <run>/control.json: {\"action\":\"continue\"|\"say\"|\"stop\"}"
+  print -u2 "       ai-duel --roundtable --resume <run dir> [--say \"…\" | --stop] [--rounds N] [--wait SEC] [--no-pause] [--judge|--no-judge]"
+  print -u2 "                                        # go on with a paused roundtable (see README: Roundtable mode)"
   print -u2 "Models: AI_DUEL_CLAUDE_MODEL (default opus), AI_DUEL_CODEX_MODEL (default: codex's own), AI_DUEL_GROK_MODEL / AI_DUEL_AGY_MODEL,"
   print -u2 "        AI_DUEL_GROK_MAX_TURNS (panel only: grok tool-turn cap, default 30)"
   print -u2 "Env:    AI_DUEL_LANG / AI_LANG (reply language, default en), AI_DUEL_TIMEOUT (default 900s),"
   print -u2 "        AI_DUEL_MODELS (panel roster, same syntax as --models; the flag wins — off unless set),"
   print -u2 "        AI_DUEL_NEUTRAL (opt-in third-party judge: auto|grok|agy|grok,agy — off by default),"
   print -u2 "        AI_DUEL_VAULT (transcript directory, default ~/notes), AI_DUEL_CONTEXT_FILE (project index)"
+  print -u2 "Roundtable: AI_DUEL_RT_ROUNDS (max rounds, default 4), AI_DUEL_RT_WAIT (moderator wait, default 1800s),"
+  print -u2 "        AI_DUEL_RT_MAX_BYTES (pause before a round whose prompt would be larger, default 400000)"
 }
 
 CONTINUE=0
@@ -42,24 +50,68 @@ take_models() {   # sets MODELS_SPEC / MODELS_FLAG and NSHIFT from "$@"
     --models=*) MODELS_FLAG=1; MODELS_SPEC="${1#--models=}"; NSHIFT=1 ;;
   esac
 }
-take_models "$@"; shift $NSHIFT
-case "${1:-}" in
-  -h|--help) usage; exit 0 ;;
-  -c|--continue) CONTINUE=1; shift ;;
-  -q|--quick)
-    QUICK=1; CONTINUE=1; shift   # quick mode is a continue mode as well
-    case "${1:-}" in
-      claude|codex|grok|agy) QMODEL="$1"; shift ;;   # only consume this argument if it names a model
+# --roundtable comes first and takes its own options; see the roundtable section below.
+RT=0; RT_RESUME=""; RT_SAY=""; RT_SAY_SET=0; RT_STOP=0
+RT_ROUNDS_ARG=""; RT_WAIT_ARG=""; RT_PAUSE_ARG=""; RT_JUDGE_ARG=""
+rt_die() { print -u2 "✗ $*"; exit 1; }
+if [[ "${1:-}" == --roundtable ]]; then
+  RT=1; shift
+  rt_val() { (( $# >= 2 )) && [[ -n "$2" ]] || rt_die "$1 needs a value"; }
+  while (( $# )); do
+    case "$1" in
+      --models)   rt_val "$@"; MODELS_FLAG=1; MODELS_SPEC="$2"; shift 2 ;;
+      --models=*) MODELS_FLAG=1; MODELS_SPEC="${1#--models=}"; shift ;;
+      --rounds)   rt_val "$@"; RT_ROUNDS_ARG="$2"; shift 2 ;;
+      --wait)     rt_val "$@"; RT_WAIT_ARG="$2"; shift 2 ;;
+      --resume)   rt_val "$@"; RT_RESUME="$2"; shift 2 ;;
+      --say)      rt_val "$@"; RT_SAY="$2"; RT_SAY_SET=1; shift 2 ;;
+      --stop)     RT_STOP=1; shift ;;
+      --pause)    RT_PAUSE_ARG=1; shift ;;
+      --no-pause) RT_PAUSE_ARG=0; shift ;;
+      --judge)    RT_JUDGE_ARG=1; shift ;;
+      --no-judge) RT_JUDGE_ARG=0; shift ;;
+      -h|--help)  usage; exit 0 ;;
+      --)         shift; break ;;
+      -*)         rt_die "unknown roundtable option: $1 (see ai-duel -h)" ;;
+      *)          break ;;
     esac
-    ;;
-esac
-(( MODELS_FLAG )) || { take_models "$@"; shift $NSHIFT; }
-if (( MODELS_FLAG )); then
-  [[ -n "$MODELS_SPEC" ]] || { print -u2 "✗ --models needs ENGINE[:MODEL],ENGINE[:MODEL]… (engines: claude codex grok agy)"; exit 1; }
-  (( ! QUICK )) || { print -u2 "✗ -q asks a single model; --models does not apply to it"; exit 1; }
+  done
+  [[ -z "$RT_ROUNDS_ARG" || "$RT_ROUNDS_ARG" == <2-> ]] || rt_die "--rounds needs a whole number of at least 2 (got: $RT_ROUNDS_ARG)"
+  [[ -z "$RT_WAIT_ARG" || "$RT_WAIT_ARG" == <1-> ]] || rt_die "--wait needs a whole number of seconds (got: $RT_WAIT_ARG)"
+  if [[ -n "$RT_RESUME" ]]; then
+    (( ! MODELS_FLAG )) || rt_die "--resume keeps the run's own roster; --models does not apply"
+    (( $# == 0 )) || rt_die "--resume continues the run's own question; drop the question text (use --say to add a message)"
+    (( ! (RT_SAY_SET && RT_STOP) )) || rt_die "--say and --stop are two different moderator moves; pick one"
+    [[ -f "$RT_RESUME/_roundtable.conf" && -f "$RT_RESUME/state.json" && -f "$RT_RESUME/prompt.txt" ]] \
+      || rt_die "not a roundtable run directory (no _roundtable.conf / state.json / prompt.txt): $RT_RESUME"
+    RT_RESUME="${RT_RESUME:A}"
+    MODELS_SPEC="$(sed -n 's/^models=//p' "$RT_RESUME/_roundtable.conf")"
+    set -- "$(< "$RT_RESUME/prompt.txt")"
+  else
+    (( ! RT_SAY_SET && ! RT_STOP )) || rt_die "--say and --stop go with --resume; a live run reads <run>/control.json instead"
+    (( MODELS_FLAG )) || MODELS_SPEC="${AI_DUEL_MODELS:-}"
+    [[ -n "$MODELS_SPEC" ]] || rt_die "--roundtable needs --models ENGINE[:MODEL],ENGINE[:MODEL]… (2–4 of claude codex grok agy), or AI_DUEL_MODELS"
+  fi
+else
+  take_models "$@"; shift $NSHIFT
+  case "${1:-}" in
+    -h|--help) usage; exit 0 ;;
+    -c|--continue) CONTINUE=1; shift ;;
+    -q|--quick)
+      QUICK=1; CONTINUE=1; shift   # quick mode is a continue mode as well
+      case "${1:-}" in
+        claude|codex|grok|agy) QMODEL="$1"; shift ;;   # only consume this argument if it names a model
+      esac
+      ;;
+  esac
+  (( MODELS_FLAG )) || { take_models "$@"; shift $NSHIFT; }
+  if (( MODELS_FLAG )); then
+    [[ -n "$MODELS_SPEC" ]] || { print -u2 "✗ --models needs ENGINE[:MODEL],ENGINE[:MODEL]… (engines: claude codex grok agy)"; exit 1; }
+    (( ! QUICK )) || { print -u2 "✗ -q asks a single model; --models does not apply to it"; exit 1; }
+  fi
+  # AI_DUEL_MODELS is the same roster from the environment; quick mode ignores it.
+  (( MODELS_FLAG || QUICK )) || MODELS_SPEC="${AI_DUEL_MODELS:-}"
 fi
-# AI_DUEL_MODELS is the same roster from the environment; quick mode ignores it.
-(( MODELS_FLAG || QUICK )) || MODELS_SPEC="${AI_DUEL_MODELS:-}"
 
 # ── Output language ──────────────────────────────────────────────
 # The contestant/judge models answer in this language. English by default.
@@ -77,6 +129,7 @@ require_cli() {
   command -v "$1" > /dev/null 2>&1 || { print -u2 "✗ Required CLI not found: $1"; exit 1; }
 }
 require_cli perl
+(( ! RT )) || require_cli python3   # the roundtable writes state.json and reads control.json with it
 
 # ── Panel roster (opt-in) ────────────────────────────────────────
 # A panel exists only when the user names it (--models / AI_DUEL_MODELS); it is never
@@ -110,7 +163,7 @@ engine_setup() {
   PMODEL[$e]="$m"
 }
 if [[ -n "$MODELS_SPEC" ]]; then
-  PANEL=1
+  PANEL=1   # a roundtable is a panel too: same roster rules, panel_ask, scrubbing
   for _item in "${(@s:,:)MODELS_SPEC}"; do
     _item="${_item//[[:space:]]/}"
     [[ -n "$_item" ]] || { print -u2 "✗ --models has an empty entry (got: $MODELS_SPEC)"; exit 1; }
@@ -153,10 +206,14 @@ fi
 # From here on, everything that used \$PROMPT uses \$FULL instead (question plus background)
 FULL="${CONTEXT}${PROMPT}"
 
-mkdir -p .ai-duel
-OUT=".ai-duel/$(date +%Y%m%d-%H%M%S)-$$-$RANDOM"
-mkdir "$OUT" || { print -u2 "✗ Could not create unique run directory: $OUT"; exit 1; }
-print -r -- "$PROMPT" > "$OUT/prompt.txt"
+if [[ -n "$RT_RESUME" ]]; then
+  OUT="$RT_RESUME"   # a resumed roundtable goes on writing into its own run directory
+else
+  mkdir -p .ai-duel
+  OUT=".ai-duel/$(date +%Y%m%d-%H%M%S)-$$-$RANDOM"
+  mkdir "$OUT" || { print -u2 "✗ Could not create unique run directory: $OUT"; exit 1; }
+  print -r -- "$PROMPT" > "$OUT/prompt.txt"
+fi
 
 # Shared flags
 # The model is pinned to opus so the run cannot inherit the claude CLI session default
@@ -464,6 +521,625 @@ shuffled() {   # print the arguments in random order, one per line (Fisher–Yat
   return 0
 }
 
+# ── Blind claim-level verdict over a panel's final answers ──────
+# panel_verdict <final round> <title>: FINAL's answers of that round get random labels
+# X/Y/Z/W, every engine in FINAL judges them blind (plus any neutral judge that is on),
+# with each side's Round 1 answer alongside so a claim's origin can be told. Used by panel
+# mode (final = Round 2) and by the roundtable (final = its last round). Sets MAP, NF, JN,
+# JUDGES, JUDGE_LOST and JUDGE_OK; the caller decides what too few verdicts means.
+# JP_EXCHANGE says how the final answers came about, JP_ADOPT names the origin of a claim
+# taken over from another side, and JMAP_FILE is where the label mapping goes.
+LABELS=(X Y Z W)
+JP_EXCHANGE="then read all the other answers and revised"
+JP_ADOPT="adopted in R2"
+JMAP_FILE="_mapping.txt"
+panel_verdict() {
+  local fr="$1" i
+  PERM=("${(@f)$(shuffled "${FINAL[@]}")}")
+  NF=${#PERM}
+  LBL=("${(@)LABELS[1,NF]}")
+  MAPP=(); ANS_BLOCK=""; R1_BLOCK=""; LR1S=()
+  for i in {1..$NF}; do
+    e="${PERM[i]}"; L="${LBL[i]}"; LR1S+=("$L-R1")
+    MAPP+=("$L=${DNAME[$e]}")
+    scrub_identity_leaks < "$OUT/$e-$fr.md" > "$OUT/_$L.md"
+    scrub_identity_leaks < "$OUT/$e-1.md" > "$OUT/_${L}1.md"
+    ANS_BLOCK+="
+[Answer $L]
+$(cat "$OUT/_$L.md")
+"
+    R1_BLOCK+="
+[$L-R1: $L's Round 1 answer, written alone]
+$(cat "$OUT/_${L}1.md")
+"
+  done
+  MAP="${(j:, :)MAPP}"
+  print -r -- "$MAP" > "$OUT/$JMAP_FILE"
+  LJ="${(j:, :)LBL}"; LR1="${(j:, :)LR1S}"
+
+  judge_prompt_panel() {  # $1 = identity line
+    print -r -- "Original question:
+$FULL
+
+Below are $NF **anonymous** final answers ($LJ). $1
+Each side first answered alone (Round 1, given below as $LR1), $JP_EXCHANGE (the final answers $LJ). Judge the final answers; use the Round 1 answers only to tell where each claim came from.
+If a name such as Claude, Codex, Grok, Gemini, Antigravity, OpenAI, Anthropic, xAI or Google appears in an answer, first decide whether it is a product/tool being discussed or a clue to the author identity; ignore only the latter.
+Do not judge which answer is better overall. Deliver a **claim-level verdict**:
+
+Step 1 | Extract atomic claims: split the key assertions of every final answer into separate claims.
+Step 2 | Judge each claim one by one and output a table with these columns:
+| Claim | Supported by (the labels whose final answer makes it, e.g. X+Z, or all, or none) | Origin (R1 independent: name the labels whose Round 1 answer made it — needs ≥2 / $JP_ADOPT / one side only) | Evidence level (tested/CLI help/official docs/reasoning only/none) | Verdict (correct/wrong/uncertain) | Basis |
+  - **Origin**: \"R1 independent\" = at least two Round 1 answers already made the claim, each on its own; write the labels, e.g. \"R1 independent (X, Z)\". \"$JP_ADOPT\" = two or more final answers make it, but at most one Round 1 answer did, so the others took it over after reading it. \"one side only\" = only one final answer makes it. Decide this from the Round 1 answers, not from how confident the final answers sound.
+  - **Verifiable facts** (commands, flags, APIs, numbers): the evidence level must be a real test or documentation, otherwise the verdict is always \"uncertain\". A confident tone is not grounds for calling something correct.
+  - **Executable questions** (code, whether a command is right): state plainly that a real test / CLI help / lint / diff decides it, not a vote between models.
+Step 3 | Summarise by category, under exactly these five headings:
+## ✅ Independent consensus (origin \"R1 independent\": at least two of the $NF sides claimed it in Round 1, before seeing each other, with evidence; give each claim's count, e.g. \"2 of $NF\")
+## 🔁 Agreed only after the exchange (origin \"$JP_ADOPT\"; one side's idea, so it counts as a single source, not as agreement)
+## ⚖️ Needs a human decision (the answers conflict and you cannot settle it with evidence)
+## 🔬 Needs a source or a real test (important, no external evidence available yet)
+## 🛠️ Executable questions (settled by a test or a command, not by voting)
+$ANS_BLOCK$R1_BLOCK
+$NODELEGATE
+$LANG_RULE"
+  }
+  JP_SELF="$(judge_prompt_panel 'One of them may be your own, but you are **not allowed to guess at or hint at the author**.')"
+  JP_NEUTRAL="$(judge_prompt_panel 'All of them were written by other AIs; you are a neutral third party who did not compete, and you must not guess at or hint at the author.')"
+
+  JN=(); for e in "${FINAL[@]}"; do JN+=("${DNAME[$e]}"); done
+  JUDGES="${(j:, :)JN}"
+  (( GROK_ON )) && JUDGES+=", Grok(neutral·$GROK_VIA)"
+  (( AGY_ON ))  && JUDGES+=", Antigravity(neutral)"
+  echo "▶ $2: blind review + claim-level verdict ($NF anonymous answers; judges: $JUDGES)…"
+  for e in "${FINAL[@]}"; do panel_ask "$e" "$OUT/judge-$e.md" "$JP_SELF" judge & done
+  neutral_judges "$JP_NEUTRAL"
+  wait
+
+  JUDGE_LOST=(); JUDGE_OK=0
+  for e in "${FINAL[@]}"; do
+    if answered "$OUT/judge-$e.md"; then (( ++JUDGE_OK )); else JUDGE_LOST+=("${DNAME[$e]}"); fi
+  done
+  (( GROK_ON )) && { if answered "$OUT/judge-grok.md"; then (( ++JUDGE_OK )); else JUDGE_LOST+=("Grok"); fi; }
+  (( AGY_ON ))  && { if answered "$OUT/judge-agy.md";  then (( ++JUDGE_OK )); else JUDGE_LOST+=("Antigravity"); fi; }
+  return 0
+}
+
+# print_verdicts: the verdicts panel_verdict collected, as "# Judge A: …" sections.
+print_verdicts() {
+  local JL=(A B C D E F) j=0 e
+  for e in "${FINAL[@]}"; do
+    (( ++j ))
+    print -r -- ""
+    print -r -- "# Judge ${JL[j]}: ${DNAME[$e]} (contestant · blind · claim-level)"
+    print -r -- ""
+    cat "$OUT/judge-$e.md"
+  done
+  if (( GROK_ON )); then
+    (( ++j ))
+    print -r -- ""
+    print -r -- "# Judge ${JL[j]}: Grok (neutral · did not compete · via $GROK_VIA · claim-level)"
+    print -r -- ""
+    cat "$OUT/judge-grok.md"
+  fi
+  if (( AGY_ON )); then
+    (( ++j ))
+    print -r -- ""
+    print -r -- "# Judge ${JL[j]}: Antigravity (neutral · did not compete · claim-level)"
+    print -r -- ""
+    cat "$OUT/judge-agy.md"
+  fi
+  return 0
+}
+
+# ── Roundtable (--roundtable) ────────────────────────────────────
+# A discussion instead of one critique round. Round 1: every engine answers alone, all in
+# parallel. Every later round: all of them speak at the same time (parallel calls, no
+# speaking order, so nobody gets the last word by position), each reading the question
+# plus the whole transcript so far. Speakers are labelled 甲/乙/丙/丁, assigned at random
+# once per run and kept for every round, so a participant can answer "乙's point 2"
+# without anyone learning which model 乙 is; the mapping is in _mapping.txt only.
+# Each later reply must say what it changed and which argument convinced it, because a
+# discussion pulls the sides together whether or not anyone is right (herding), and only
+# a named reason makes that visible. It ends with a STATUS line; the discussion stops when
+# every participant says CONVERGED in the same round, at the round cap, or when the
+# moderator stops it. The blind verdict then runs over the last answers, with the Round 1
+# answers beside them, so agreement reached in the discussion is still told apart from
+# agreement that was there before anyone had read anyone else.
+#
+# The moderator (the user, a viewer window, or an agent acting for them) steers through
+# one file: between rounds the script looks for <run>/control.json and, unless
+# --no-pause, waits for it. It is read once and renamed control-<round>.json, so it is
+# never applied twice; a writer that puts it there mid-round is heard at the next
+# boundary. Writers should write control.json.tmp and rename it; only the exact name
+# control.json is read. What a viewer reads, state.json and transcript.md, is always
+# replaced by rename, never written in place. The formats are in the README.
+if (( RT )); then
+  zmodload zsh/datetime
+  RT_ALL_LABELS=(甲 乙 丙 丁)
+  RT_CAP="${AI_DUEL_RT_MAX_BYTES:-400000}"
+  [[ "$RT_CAP" == <1-> ]] || rt_die "AI_DUEL_RT_MAX_BYTES must be a whole number of bytes (got: $RT_CAP)"
+  OUT="${OUT:A}"
+  typeset -A L2E RT_ST RT_P
+  RT_LABELS=(); RT_ACTIVE=(); RT_DROPPED=()
+  RT_ROUND=0 RT_RUN_NOW=0 RT_ACTION="" RT_SIZE_OK=0 RT_JUDGE_THIS=1 RT_OUTCOME="" RT_WAIT_UNTIL="" RT_NEXT_BYTES=""
+  RT_FINAL_PATH=""
+  RDESC=()
+  for e in "${ROSTER_E[@]}"; do RDESC+=("${DNAME[$e]} (${PMODEL[$e]:-its default model})"); done
+
+  # state.json, replaced atomically (temp file in the same directory, then rename).
+  RT_PY_STATE='
+import json, os, sys, time, tempfile
+out = sys.argv[1]
+a = dict(x.split("=", 1) for x in sys.argv[2:])
+lst = lambda k: [x for x in a.get(k, "").split(",") if x]
+num = lambda k: int(a[k]) if a.get(k) else None
+iso = lambda t: time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(t)) if t else None
+labels = lst("labels")
+st = {l: {} for l in labels}
+p = os.path.join(out, "_status.tsv")
+if os.path.exists(p):
+    for line in open(p, encoding="utf-8"):
+        f = line.rstrip("\n").split("\t", 2)
+        if len(f) == 3:
+            st.setdefault(f[0], {})[f[1]] = f[2]
+tr = os.path.join(out, "transcript.md")
+d = {
+    "version": 1,
+    "status": a["status"],
+    "reason": a.get("reason") or None,
+    "outcome": a.get("outcome") or None,
+    "round": int(a["round"]),
+    "max_rounds": int(a["max_rounds"]),
+    "labels": labels,
+    "active": lst("active"),
+    "dropped": lst("dropped"),
+    "statuses": st,
+    "transcript": tr,
+    "transcript_bytes": os.path.getsize(tr) if os.path.exists(tr) else 0,
+    "next_prompt_bytes": num("next_bytes"),
+    "prompt_cap_bytes": int(a["cap"]),
+    "control": os.path.join(out, "control.json"),
+    "pause": a["pause"] == "1",
+    "judge": a["judge"] == "1",
+    "pid": int(a["pid"]),
+    "started": iso(int(a["started"])),
+    "updated": iso(time.time()),
+    "wait_until": iso(num("wait_until")),
+    "final": a.get("final") or None,
+}
+fd, tmp = tempfile.mkstemp(dir=out, prefix=".state.", suffix=".tmp")
+with os.fdopen(fd, "w", encoding="utf-8") as f:
+    json.dump(d, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+os.chmod(tmp, 0o644)
+os.replace(tmp, os.path.join(out, "state.json"))
+'
+  rt_state() {   # rt_state <status> [reason]
+    python3 -I -c "$RT_PY_STATE" "$OUT" "status=$1" "reason=${2:-}" "outcome=$RT_OUTCOME" \
+      "round=$RT_ROUND" "max_rounds=$RT_MAX" "labels=${(j:,:)RT_LABELS}" "active=${(j:,:)RT_ACTIVE}" \
+      "dropped=${(j:,:)RT_DROPPED}" "next_bytes=$RT_NEXT_BYTES" "cap=$RT_CAP" "pause=$RT_PAUSE" \
+      "judge=$RT_JUDGE" "pid=$$" "started=$RT_STARTED" "wait_until=$RT_WAIT_UNTIL" "final=$RT_FINAL_PATH"
+  }
+  # The run's settings, for --resume: key=value lines, read back with sed, never sourced.
+  rt_conf_write() {
+    local L
+    { print -r -- "models=${(j:,:)RT_SPEC}"
+      for L in "${RT_LABELS[@]}"; do print -r -- "label.$L=${L2E[$L]}"; done
+      print -r -- "max_rounds=$RT_MAX"; print -r -- "pause=$RT_PAUSE"; print -r -- "judge=$RT_JUDGE"
+      print -r -- "wait=$RT_WAIT"; print -r -- "started=$RT_STARTED"
+    } > "$OUT/._roundtable.conf.tmp"
+    mv -f "$OUT/._roundtable.conf.tmp" "$OUT/_roundtable.conf"
+  }
+  rt_conf() { sed -n "s/^$1=//p" "$OUT/_roundtable.conf" | head -1; }
+
+  # The last non-blank line of a reply, read leniently (markdown bold or code ticks
+  # around it are dropped): CONVERGED, OPEN: <points>, or MISSING when there is none.
+  rt_status_line() {
+    perl -ne 'next unless /\S/; $l = $_; END { $l //= ""; $l =~ s/[`*]//g; $l =~ s/^\s+|\s+$//g;
+      if ($l =~ /^STATUS:\s*CONVERGED\.?$/) { print "CONVERGED" }
+      elsif ($l =~ /^STATUS:\s*(OPEN\b.*)$/) { ($o = $1) =~ s/\t/ /g; print $o }
+      else { print "MISSING" } }' "$1"
+  }
+
+  # The discussion so far, labels only: rounds 1..$1 with the moderator's messages where
+  # they were given (after the round they follow). The same text goes into the prompts
+  # and into transcript.md.
+  rt_body() {
+    local k L
+    for (( k = 1; k <= $1; k++ )); do
+      print -r -- "# Round $k"
+      for L in "${RT_LABELS[@]}"; do
+        if [[ -f "$OUT/_$L-$k.md" ]]; then
+          print; print -r -- "## $L"; print; cat "$OUT/_$L-$k.md"
+        elif [[ -f "$OUT/_$L-$k.left" ]]; then
+          print; print -r -- "## $L"; print; print -r -- "($L gave no usable reply in round $k and has left the table.)"
+        fi
+      done
+      print
+      if [[ -s "$OUT/moderator-$k.md" ]]; then
+        print -r -- "# 主持人 (after round $k)"; print; cat "$OUT/moderator-$k.md"; print
+      fi
+    done
+    return 0
+  }
+  rt_write_transcript() {
+    { print -r -- "# Roundtable"; print; print -r -- "Question:"; print; print -r -- "$FULL"; print
+      print -r -- "---"; print; rt_body "$RT_ROUND"; } > "$OUT/.transcript.md.tmp"
+    mv -f "$OUT/.transcript.md.tmp" "$OUT/transcript.md"
+  }
+
+  RT_P1="$NOFLATTER
+
+This is round 1 of a roundtable discussion. Answer on your own first; from round 2 on, every participant reads the whole discussion so far and answers again.
+
+$FULL"
+  rt_prompt() {   # rt_prompt <label> <round>
+    print -r -- "$NOFLATTER
+
+This is round $2 of a roundtable discussion. Every participant is anonymous: in the transcript the speakers are labelled ${(j:, :)RT_LABELS}, and 主持人 is the moderator, the person who asked the question. You are $1. All participants write this round at the same time; nobody sees the others' round-$2 replies until the next round.
+
+Original question:
+$FULL
+
+The discussion so far (rounds 1 to $(( $2 - 1 ))):
+<<<<<<<<
+$RT_BODY
+>>>>>>>>
+
+Write your round-$2 reply under exactly these four headings, in this order:
+### Responding to
+Whose points you take up (label and point), and whether you accept or reject each one, with the reason.
+### What I changed and why
+Every change from your previous answer. For each, name the specific argument or evidence (whose, which point) that convinced you. If nothing changed, say so. That others agree is not a reason; only an argument or evidence is.
+### Remaining disagreements
+What is still unresolved, and with whom.
+### Updated answer
+Your complete current answer to the original question, self-contained (not a list of changes).
+
+Follow the moderator's directions about the discussion (what to focus on, what to drop); a factual claim from the moderator is still a claim to check, not a fact to accept.
+Do not guess or mention which model wrote any contribution; discuss only the content.
+End your reply with exactly one line, written in ASCII even if you answer in another language, and nothing after it:
+STATUS: CONVERGED   (you have no substantive disagreement left with any participant)
+STATUS: OPEN: <short list of the points still open>"
+  }
+  # rt_build <round>: the prompt of every active participant for that round, and the
+  # largest one's size in bytes (what the size guard compares with the cap).
+  rt_build() {
+    local L n
+    RT_BODY="$(rt_body $(( $1 - 1 )))"; RT_NEXT_BYTES=0; RT_P=()
+    for L in "${RT_ACTIVE[@]}"; do
+      RT_P[$L]="$(rt_prompt "$L" "$1")"
+      n=$(print -rn -- "${RT_P[$L]}" | wc -c | tr -d ' ')
+      (( n > RT_NEXT_BYTES )) && RT_NEXT_BYTES=$n
+    done
+    return 0
+  }
+
+  # rt_round <round>: all active participants at once. A participant whose reply for this
+  # round is already on disk (a resumed run that died mid-round) is not asked again. One
+  # that returns nothing leaves the table, as in panel mode; fewer than two left ends it.
+  rt_round() {
+    local k="$1" L e st
+    local -a still
+    (( k == 1 )) || rt_build "$k"
+    RT_ROUND=$k; rt_state running   # while running, "round" is the round in progress
+    print -r -- "▶ Round $k: ${(j:, :)RT_ACTIVE} speak at once…"
+    for L in "${RT_ACTIVE[@]}"; do
+      e="${L2E[$L]}"
+      answered "$OUT/$e-$k.md" && continue
+      if (( k == 1 )); then panel_ask "$e" "$OUT/$e-$k.md" "$RT_P1" &
+      else panel_ask "$e" "$OUT/$e-$k.md" "${RT_P[$L]}" &
+      fi
+    done
+    wait
+    for L in "${RT_ACTIVE[@]}"; do
+      e="${L2E[$L]}"
+      if answered "$OUT/$e-$k.md"; then
+        scrub_identity_leaks < "$OUT/$e-$k.md" > "$OUT/_$L-$k.md"
+        still+=("$L")
+        if (( k >= 2 )); then
+          st="$(rt_status_line "$OUT/$e-$k.md")"; RT_ST[$L:$k]="$st"
+          print -r -- "$L"$'\t'"$k"$'\t'"$st" >> "$OUT/_status.tsv"
+        fi
+      else
+        RT_DROPPED+=("$L"); : > "$OUT/_$L-$k.left"; RT_ST[$L:$k]=DROPPED
+        print -r -- "$L"$'\t'"$k"$'\t'"DROPPED" >> "$OUT/_status.tsv"
+        print -u2 "⚠ $L (${DNAME[$e]}) gave no usable reply in round $k (timed out after ${TO}s, out of quota, or the CLI failed); it leaves the table."
+        [[ -s "$OUT/$e-$k.err" ]] && { print -u2 "  $e-$k.err (tail):"; tail -5 "$OUT/$e-$k.err" | sed 's/^/    /' >&2; }
+      fi
+    done
+    RT_ACTIVE=("${still[@]}")
+    rt_write_transcript
+    if (( k >= 2 )); then
+      local -a sl=(); for L in "${RT_ACTIVE[@]}"; do sl+=("$L ${RT_ST[$L:$k]}"); done
+      print -r -- "  status: ${(j: · :)sl}"
+    fi
+    print -r -- "  transcript.md: $(wc -c < "$OUT/transcript.md" | tr -d ' ') bytes"
+    if (( ${#RT_ACTIVE} < 2 )); then
+      RT_OUTCOME=failed; rt_state failed "fewer than two participants left"
+      print -u2 "✗ Fewer than two participants are left, so there is no discussion to go on with. Everything so far is in $OUT/"
+      exit 1
+    fi
+    return 0
+  }
+  rt_converged() {
+    local L
+    (( RT_ROUND >= 2 )) || return 1
+    for L in "${RT_ACTIVE[@]}"; do [[ "${RT_ST[$L:$RT_ROUND]:-}" == CONVERGED ]] || return 1; done
+    return 0
+  }
+
+  # rt_move <file> <tag>: rename a control file it has read to control-<round>[-tag][-n].json
+  # under a name not yet taken, so no control file is read twice or overwritten.
+  rt_move() {
+    local base="$OUT/control-$RT_ROUND${2:+-$2}" n i=2
+    n="$base.json"
+    while [[ -e "$n" ]]; do n="$base-$i.json"; (( ++i )); done
+    mv "$1" "$n"
+    print -r -- "$n"
+  }
+  RT_PY_CONTROL='
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception as e:
+    print("bad"); print("not valid JSON (%s)" % e); sys.exit()
+if not isinstance(d, dict) or d.get("action") not in ("continue", "say", "stop"):
+    print("bad"); print("\"action\" must be \"continue\", \"say\" or \"stop\""); sys.exit()
+if d["action"] == "say":
+    t = d.get("text")
+    if not isinstance(t, str) or not t.strip():
+        print("bad"); print("\"say\" needs a non-empty \"text\""); sys.exit()
+    open(sys.argv[2], "w", encoding="utf-8").write(t.strip() + "\n")
+print(d["action"]); print("0" if d.get("judge") is False else "1")
+'
+  rt_add_say() {   # rt_add_say <file>: the moderator's message, after the current round
+    local m="$OUT/moderator-$RT_ROUND.md"
+    [[ -s "$m" ]] && print >> "$m"
+    cat "$1" >> "$m"
+    print -r -- "  主持人 message added after round $RT_ROUND ($(wc -c < "$1" | tr -d ' ') bytes)."
+  }
+  # rt_take: read control.json into RT_ACTION. A file that does not parse is read again
+  # once a second later (a writer that did not rename may still be writing), then moved
+  # aside as control-<round>-bad.json; returns 1 so the caller keeps waiting.
+  rt_take() {
+    local -a r; local f="$OUT/control.json" try
+    for try in 1 2; do
+      r=("${(@f)$(python3 -I -c "$RT_PY_CONTROL" "$f" "$OUT/_say.txt")}")
+      [[ "${r[1]:-}" == bad ]] || break
+      (( try == 1 )) && sleep 1
+    done
+    if [[ "${r[1]:-}" == bad ]]; then
+      print -u2 "⚠ control.json ignored: ${r[2]:-unreadable} (moved to $(rt_move "$f" bad))"
+      return 1
+    fi
+    RT_ACTION="${r[1]}"
+    [[ "${r[2]:-1}" == 0 ]] && RT_JUDGE_THIS=0
+    print -r -- "  control.json: $RT_ACTION (kept as $(rt_move "$f" ""))"
+    [[ "$RT_ACTION" == say ]] && rt_add_say "$OUT/_say.txt"
+    return 0
+  }
+  # rt_wait <seconds> <reason>: take control.json if it is already there (it may have been
+  # written mid-round); otherwise wait for it up to <seconds>, 0 = only look. Sets
+  # RT_ACTION to continue | say | stop, "continue" when nothing came in a 0-second look,
+  # "timeout" when the wait ran out.
+  rt_wait() {
+    local secs="$1" reason="$2" t0=$SECONDS
+    RT_ACTION=""
+    [[ -f "$OUT/control.json" ]] && rt_take && return 0
+    if (( secs == 0 )); then RT_ACTION=continue; return 0; fi
+    RT_WAIT_UNTIL=$(( EPOCHSECONDS + secs )); rt_state waiting "$reason"
+    print -r -- "⏸ Waiting up to ${secs}s for the moderator: write $OUT/control.json"
+    print -r -- "  ({\"action\":\"continue\"}, {\"action\":\"say\",\"text\":\"…\"} or {\"action\":\"stop\"}; write control.json.tmp, then rename it)"
+    while :; do
+      if [[ -f "$OUT/control.json" ]] && rt_take; then break; fi
+      if (( SECONDS - t0 >= secs )); then RT_ACTION=timeout; break; fi
+      sleep 0.5
+    done
+    RT_WAIT_UNTIL=""
+    return 0
+  }
+  rt_pause() {   # rt_pause <reason>: nobody answered in time; leave it resumable and exit
+    rt_state paused "$1"
+    print -r -- "⏸ No moderator reply within ${RT_WAIT}s; the roundtable is paused after round $RT_ROUND."
+    print -r -- "  Go on with: ai-duel --roundtable --resume $OUT [--say \"…\" | --stop]"
+    exit 0
+  }
+
+  if [[ -z "$RT_RESUME" ]]; then
+    RT_MAX="${RT_ROUNDS_ARG:-${AI_DUEL_RT_ROUNDS:-4}}"
+    [[ "$RT_MAX" == <2-> ]] || rt_die "AI_DUEL_RT_ROUNDS must be a whole number of at least 2 (got: $RT_MAX)"
+    RT_WAIT="${RT_WAIT_ARG:-${AI_DUEL_RT_WAIT:-1800}}"
+    [[ "$RT_WAIT" == <1-> ]] || rt_die "AI_DUEL_RT_WAIT must be a whole number of seconds (got: $RT_WAIT)"
+    RT_PAUSE="${RT_PAUSE_ARG:-1}"; RT_JUDGE="${RT_JUDGE_ARG:-1}"; RT_STARTED=$EPOCHSECONDS
+    RT_SPEC=(); for e in "${ROSTER_E[@]}"; do RT_SPEC+=("$e${PMODEL[$e]:+:${PMODEL[$e]}}"); done
+    order=("${(@f)$(shuffled "${ROSTER_E[@]}")}")
+    MAPP=()
+    for i in {1..${#order}}; do
+      L="${RT_ALL_LABELS[i]}"; L2E[$L]="${order[i]}"; RT_LABELS+=("$L"); MAPP+=("$L=${DNAME[${order[i]}]}")
+    done
+    RT_ACTIVE=("${RT_LABELS[@]}")
+    print -r -- "${(j:, :)MAPP}" > "$OUT/_mapping.txt"
+    print -r -- "roundtable: ${(j:, :)RDESC}" > "$OUT/roster.txt"
+    rt_conf_write
+    RT_RUN_NOW=1
+    print -r -- "🪑 Roundtable: ${(j:, :)RDESC}; up to $RT_MAX rounds; run directory $OUT"
+    (( RT_PAUSE )) && print -r -- "  Between rounds it waits up to ${RT_WAIT}s for $OUT/control.json (--no-pause: it only looks)."
+  else
+    for L in "${RT_ALL_LABELS[@]}"; do
+      e="$(rt_conf "label.$L")"; [[ -n "$e" ]] || continue
+      L2E[$L]="$e"; RT_LABELS+=("$L")
+    done
+    RT_MAX="${RT_ROUNDS_ARG:-$(rt_conf max_rounds)}"; RT_WAIT="${RT_WAIT_ARG:-$(rt_conf wait)}"
+    RT_PAUSE="${RT_PAUSE_ARG:-$(rt_conf pause)}"; RT_JUDGE="${RT_JUDGE_ARG:-$(rt_conf judge)}"
+    RT_STARTED="$(rt_conf started)"; RT_SPEC=("${(@s:,:)MODELS_SPEC}")
+    s=("${(@f)$(python3 -I -c 'import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+for k in ("status", "round", "reason", "pid", "outcome"):
+    print(d.get(k) or "")
+print(",".join(d.get("active") or [])); print(",".join(d.get("dropped") or []))' "$OUT/state.json")}")
+    # $(…) drops trailing empty lines, so the last fields may be missing altogether.
+    rs="${s[1]:-}"; RT_ROUND="${s[2]:-0}"; rr="${s[3]:-}"; rpid="${s[4]:-0}"; RT_OUTCOME="${s[5]:-}"
+    RT_ACTIVE=(${(s:,:)${s[6]:-}}); RT_DROPPED=(${(s:,:)${s[7]:-}})   # unquoted: an empty list stays empty
+    case "$rs" in
+      paused) ;;
+      running|waiting|judging)
+        if [[ "$rpid" == <1-> ]] && kill -0 "$rpid" 2> /dev/null; then
+          rt_die "this roundtable is still running (pid $rpid, state $rs); write $OUT/control.json instead of resuming it"
+        fi ;;
+      *) rt_die "this roundtable has already ended (state: $rs); start a new one, or ai-duel -c to build on its final.md" ;;
+    esac
+    if [[ -f "$OUT/_status.tsv" ]]; then
+      while IFS=$'\t' read -r L k st; do RT_ST[$L:$k]="$st"; done < "$OUT/_status.tsv"
+    fi
+    rt_conf_write
+    print -r -- "↻ Resuming the roundtable in $OUT (state $rs, after round $RT_ROUND of $RT_MAX)"
+    if [[ "$rs" == running ]]; then
+      RT_RUN_NOW=$RT_ROUND; RT_ROUND=$(( RT_ROUND - 1 ))   # the round that died; answered replies are kept
+    elif [[ "$rs" == judging ]]; then
+      RT_ACTION=judge
+    else
+      [[ "$rr" == size ]] && RT_SIZE_OK=1   # resuming a size pause is the go-ahead for the big round
+      if (( RT_STOP )); then RT_ACTION=stop
+      elif (( RT_SAY_SET )); then
+        print -r -- "$RT_SAY" > "$OUT/_say.txt"; rt_add_say "$OUT/_say.txt"; RT_ACTION=say
+      elif [[ -f "$OUT/control.json" ]] && rt_take; then :
+      else RT_ACTION=continue
+      fi
+      if (( RT_STOP || RT_SAY_SET )) && [[ -f "$OUT/control.json" ]]; then
+        print -u2 "⚠ control.json was also there; the command-line move wins (file kept as $(rt_move "$OUT/control.json" unused))"
+      fi
+    fi
+  fi
+
+  (( RT_RUN_NOW )) && rt_round "$RT_RUN_NOW"
+  while [[ "$RT_ACTION" != judge ]]; do
+    if rt_converged; then RT_OUTCOME=converged; break; fi
+    if (( RT_ROUND >= RT_MAX )); then RT_OUTCOME=max_rounds; break; fi
+    # The moderator's turn: a control.json already there is taken at once; otherwise wait
+    # for one (or, with --no-pause, only look).
+    if [[ -z "$RT_ACTION" ]]; then
+      if (( RT_PAUSE )); then rt_wait "$RT_WAIT" round; else rt_wait 0 round; fi
+    fi
+    case "$RT_ACTION" in
+      timeout) rt_pause round ;;
+      stop) RT_OUTCOME=stopped; break ;;
+    esac
+    RT_ACTION=""
+    rt_write_transcript   # shows a new 主持人 message before the round starts
+    # Size guard: every round resends the whole transcript to every participant. A round
+    # whose largest prompt is over the cap is not sent until the moderator says so, even
+    # with --no-pause; going on after this pause is that go-ahead.
+    rt_build $(( RT_ROUND + 1 ))
+    print -r -- "  round $(( RT_ROUND + 1 )) prompt: up to $RT_NEXT_BYTES bytes per participant (cap $RT_CAP)"
+    if (( RT_NEXT_BYTES > RT_CAP && ! RT_SIZE_OK )); then
+      print -u2 "⚠ Round $(( RT_ROUND + 1 )) would send $RT_NEXT_BYTES bytes to each participant, over the $RT_CAP-byte cap (AI_DUEL_RT_MAX_BYTES). Not sent; continue to send it anyway, or stop."
+      rt_wait "$RT_WAIT" size
+      case "$RT_ACTION" in
+        timeout) rt_pause size ;;
+        stop) RT_OUTCOME=stopped; break ;;
+      esac
+      RT_ACTION=""
+      rt_write_transcript
+    fi
+    RT_SIZE_OK=0
+    rt_round $(( RT_ROUND + 1 ))
+  done
+  [[ -n "$RT_OUTCOME" ]] || RT_OUTCOME=stopped
+  case "$RT_OUTCOME" in
+    converged)  RT_END="every participant reported CONVERGED in round $RT_ROUND" ;;
+    max_rounds) RT_END="the round cap ($RT_MAX) was reached with points still open" ;;
+    *)          RT_END="the moderator stopped it after round $RT_ROUND" ;;
+  esac
+  print -r -- "■ Discussion over: $RT_END."
+
+  # The blind verdict over the last answers (default on; --no-judge, or a stop with
+  # "judge": false, skips it). Agreement after a discussion is the weakest kind of
+  # agreement: the verdict's origin column is what shows which claims were already shared
+  # in Round 1 and which were taken over in the discussion.
+  FINAL=(); for L in "${RT_ACTIVE[@]}"; do FINAL+=("${L2E[$L]}"); done
+  JUDGED=0; JUDGE_FAIL=0
+  if (( RT_JUDGE && RT_JUDGE_THIS )); then
+    rt_state judging
+    JP_EXCHANGE="then discussed the question over $RT_ROUND rounds in all, reading the whole discussion each round, and revised"
+    JP_ADOPT="adopted later"
+    JMAP_FILE="_judge-mapping.txt"
+    panel_verdict "$RT_ROUND" "Verdict"
+    JUDGED=1
+    if (( ${#JUDGE_LOST} )); then
+      print -u2 "⚠ No usable verdict from: ${JUDGE_LOST[*]} (timed out after ${TO}s, out of quota, or the CLI failed)."
+      if (( JUDGE_OK < 2 )); then
+        JUDGE_FAIL=1
+        print -u2 "✗ Fewer than two judges returned a verdict; final.md carries the discussion without a usable verdict."
+      fi
+    fi
+  fi
+  {
+    print -r -- "> 🪑 Roundtable over $RT_ROUND rounds: $RT_END. Speakers: **$(< "$OUT/_mapping.txt")** (the participants saw only the labels; the discussion is in transcript.md)"
+    print -r -- "> Panel (--roundtable): ${(j:, :)RDESC}"
+    DN=(); for L in "${RT_DROPPED[@]}"; do DN+=("$L=${DNAME[${L2E[$L]}]}"); done
+    (( ${#DN} )) && print -r -- "> Left the table (no usable reply): ${(j:, :)DN}"
+    print -r -- "> Agreement reached in a discussion is **model consensus after an exchange**: every round showed each participant all the others, so a shared conclusion may be one side's idea that the rest adopted. It is not independent agreement, and not truth."
+    if (( JUDGED )); then
+      print -r -- "> ⚖️ Blind-review mapping: **$MAP** (fresh random labels; the judges saw the last answers and the Round 1 answers, with identity clues scrubbed)"
+      print -r -- "> ✅ lists only claims at least two sides made **in Round 1, before seeing each other**. Claims taken over during the discussion are under 🔁 and count as one source."
+      if (( GROK_ON || AGY_ON )); then
+        print -r -- "> Judging panel: every participant (family-level self-preference can survive the blinding) + neutral judge(s) ${JUDGES#${(j:, :)JN}, }. Anything marked 🔬/🛠️ **must be confirmed by you** against documentation or a real test."
+      else
+        print -r -- "> Judging panel: every participant, **no third-party neutral judge** (family-level self-preference can survive the blinding); anything marked 🔬/🛠️ **must be confirmed by you** against documentation or a real test."
+      fi
+      (( JUDGE_FAIL )) && print -r -- "> ⚠ Fewer than two judges returned a verdict; what did arrive is below."
+    else
+      print -r -- "> No blind verdict was run (--no-judge, or stopped with \"judge\": false)."
+    fi
+    print -r -- ""
+    print -r -- "# Final answers"
+    for L in "${RT_ACTIVE[@]}"; do
+      print -r -- ""
+      print -r -- "## $L: ${DNAME[${L2E[$L]}]}, round $RT_ROUND"
+      print -r -- ""
+      cat "$OUT/${L2E[$L]}-$RT_ROUND.md"
+    done
+    (( JUDGED )) && print_verdicts
+  } > "$OUT/final.md"
+  RT_FINAL_PATH="$OUT/final.md"
+  case "$RT_OUTCOME" in
+    converged)  rt_state converged ;;
+    max_rounds) rt_state done "max rounds" ;;
+    *)          rt_state stopped "moderator" ;;
+  esac
+
+  VAULT="${AI_DUEL_VAULT:-$HOME/notes}"
+  if [[ -d "$VAULT" ]]; then
+    NOTE_DIR="$VAULT/ai-duel"; mkdir -p "$NOTE_DIR"
+    TITLE="$(print -r -- "$PROMPT" | tr '\n' ' ' | sed 's#[/\\:*?"<>|]# #g' | cut -c1-40)"
+    NOTE="$NOTE_DIR/$(date +%Y%m%d-%H%M%S) ${TITLE}.md"
+    FM=(); for L in "${RT_ACTIVE[@]}"; do [[ "${L2E[$L]}" == agy ]] && FM+=(antigravity) || FM+=("${L2E[$L]}"); done
+    {
+      print -r -- "---"
+      print -r -- "tags: [ai-duel, roundtable]"
+      print -r -- "date: $(date +%Y-%m-%d)"
+      print -r -- "models: [${(j:, :)FM}]"
+      print -r -- "---"
+      print -r -- ""
+      print -r -- "# Question"
+      print -r -- ""
+      print -r -- "$PROMPT"
+      print -r -- ""
+      print -r -- "# Combined conclusion"
+      print -r -- ""
+      cat "$OUT/final.md"
+      print -r -- ""
+      print -r -- "---"
+      print -r -- ""
+      rt_body "$RT_ROUND"
+    } > "$NOTE"
+    echo "✅ Done. Filed into the vault: ${NOTE#$HOME/}"
+  fi
+  echo "✅ Roundtable finished: $OUT/final.md (discussion: $OUT/transcript.md)"
+  (( ! JUDGE_FAIL )) || exit 1
+  exit 0
+fi
+
 # ── Quick follow-up mode: one AI answers directly, peer critique and verdict skipped ──
 if (( QUICK )); then
   echo "⚡ Quick follow-up (single AI: $QMODEL, skipping peer critique and verdict)…"
@@ -535,7 +1211,6 @@ fi
 # in Round 1 count as independent consensus. The fixed Claude-vs-Codex duel further down
 # is untouched by any of this.
 if (( PANEL )); then
-  LABELS=(X Y Z W)
   RDESC=()
   for e in "${ROSTER_E[@]}"; do RDESC+=("${DNAME[$e]} (${PMODEL[$e]:-its default model})"); done
   print -r -- "panel: ${(j:, :)RDESC}" > "$OUT/roster.txt"
@@ -610,72 +1285,8 @@ $block" &
     fi
   fi
 
-  # Round 3: random labels, scrubbed copies of the final and the Round 1 answers.
-  PERM=("${(@f)$(shuffled "${FINAL[@]}")}")
-  NF=${#PERM}
-  LBL=("${(@)LABELS[1,NF]}")
-  MAPP=(); ANS_BLOCK=""; R1_BLOCK=""; LR1S=()
-  for i in {1..$NF}; do
-    e="${PERM[i]}"; L="${LBL[i]}"; LR1S+=("$L-R1")
-    MAPP+=("$L=${DNAME[$e]}")
-    scrub_identity_leaks < "$OUT/$e-2.md" > "$OUT/_$L.md"
-    scrub_identity_leaks < "$OUT/$e-1.md" > "$OUT/_${L}1.md"
-    ANS_BLOCK+="
-[Answer $L]
-$(cat "$OUT/_$L.md")
-"
-    R1_BLOCK+="
-[$L-R1: $L's Round 1 answer, written alone]
-$(cat "$OUT/_${L}1.md")
-"
-  done
-  MAP="${(j:, :)MAPP}"
-  print -r -- "$MAP" > "$OUT/_mapping.txt"
-  LJ="${(j:, :)LBL}"; LR1="${(j:, :)LR1S}"
+  panel_verdict 2 "Round 3"
 
-  judge_prompt_panel() {  # $1 = identity line
-    print -r -- "Original question:
-$FULL
-
-Below are $NF **anonymous** final answers ($LJ). $1
-Each side first answered alone (Round 1, given below as $LR1), then read all the other answers and revised (the final answers $LJ). Judge the final answers; use the Round 1 answers only to tell where each claim came from.
-If a name such as Claude, Codex, Grok, Gemini, Antigravity, OpenAI, Anthropic, xAI or Google appears in an answer, first decide whether it is a product/tool being discussed or a clue to the author identity; ignore only the latter.
-Do not judge which answer is better overall. Deliver a **claim-level verdict**:
-
-Step 1 | Extract atomic claims: split the key assertions of every final answer into separate claims.
-Step 2 | Judge each claim one by one and output a table with these columns:
-| Claim | Supported by (the labels whose final answer makes it, e.g. X+Z, or all, or none) | Origin (R1 independent: name the labels whose Round 1 answer made it — needs ≥2 / adopted in R2 / one side only) | Evidence level (tested/CLI help/official docs/reasoning only/none) | Verdict (correct/wrong/uncertain) | Basis |
-  - **Origin**: \"R1 independent\" = at least two Round 1 answers already made the claim, each on its own; write the labels, e.g. \"R1 independent (X, Z)\". \"adopted in R2\" = two or more final answers make it, but at most one Round 1 answer did, so the others took it over after reading it. \"one side only\" = only one final answer makes it. Decide this from the Round 1 answers, not from how confident the final answers sound.
-  - **Verifiable facts** (commands, flags, APIs, numbers): the evidence level must be a real test or documentation, otherwise the verdict is always \"uncertain\". A confident tone is not grounds for calling something correct.
-  - **Executable questions** (code, whether a command is right): state plainly that a real test / CLI help / lint / diff decides it, not a vote between models.
-Step 3 | Summarise by category, under exactly these five headings:
-## ✅ Independent consensus (origin \"R1 independent\": at least two of the $NF sides claimed it in Round 1, before seeing each other, with evidence; give each claim's count, e.g. \"2 of $NF\")
-## 🔁 Agreed only after the exchange (origin \"adopted in R2\"; one side's idea, so it counts as a single source, not as agreement)
-## ⚖️ Needs a human decision (the answers conflict and you cannot settle it with evidence)
-## 🔬 Needs a source or a real test (important, no external evidence available yet)
-## 🛠️ Executable questions (settled by a test or a command, not by voting)
-$ANS_BLOCK$R1_BLOCK
-$NODELEGATE
-$LANG_RULE"
-  }
-  JP_SELF="$(judge_prompt_panel 'One of them may be your own, but you are **not allowed to guess at or hint at the author**.')"
-  JP_NEUTRAL="$(judge_prompt_panel 'All of them were written by other AIs; you are a neutral third party who did not compete, and you must not guess at or hint at the author.')"
-
-  JN=(); for e in "${FINAL[@]}"; do JN+=("${DNAME[$e]}"); done
-  JUDGES="${(j:, :)JN}"
-  (( GROK_ON )) && JUDGES+=", Grok(neutral·$GROK_VIA)"
-  (( AGY_ON ))  && JUDGES+=", Antigravity(neutral)"
-  echo "▶ Round 3: blind review + claim-level verdict ($NF anonymous answers; judges: $JUDGES)…"
-  for e in "${FINAL[@]}"; do panel_ask "$e" "$OUT/judge-$e.md" "$JP_SELF" judge & done
-  neutral_judges "$JP_NEUTRAL"
-  wait
-
-  JUDGE_LOST=(); JUDGE_OK=0
-  for e in "${FINAL[@]}"; do
-    if answered "$OUT/judge-$e.md"; then (( ++JUDGE_OK )); else JUDGE_LOST+=("${DNAME[$e]}"); fi
-  done
-  (( GROK_ON )) && { if answered "$OUT/judge-grok.md"; then (( ++JUDGE_OK )); else JUDGE_LOST+=("Grok"); fi; }
-  (( AGY_ON ))  && { if answered "$OUT/judge-agy.md";  then (( ++JUDGE_OK )); else JUDGE_LOST+=("Antigravity"); fi; }
   if (( ${#JUDGE_LOST} )); then
     print -u2 "⚠ No usable verdict from: ${JUDGE_LOST[*]} (timed out after ${TO}s, out of quota, or the CLI failed)."
     if (( JUDGE_OK < 2 )); then
@@ -687,7 +1298,6 @@ $LANG_RULE"
     print -u2 "  Continuing with the remaining judges; final.md is thinner than a full run."
   fi
 
-  JL=(A B C D E F)
   {
     print -r -- "> ⚖️ Blind-review mapping: **$MAP** (the judges saw $NF anonymous answers under random labels, with identity clues scrubbed)"
     print -r -- "> Panel (--models): ${(j:, :)RDESC}"
@@ -703,28 +1313,7 @@ $LANG_RULE"
     else
       print -r -- "> Judging panel: every contestant, **no third-party neutral judge** (family-level self-preference can survive the blinding); anything marked 🔬/🛠️ **must be confirmed by you** against documentation or a real test."
     fi
-    j=0
-    for e in "${FINAL[@]}"; do
-      (( ++j ))
-      print -r -- ""
-      print -r -- "# Judge ${JL[j]}: ${DNAME[$e]} (contestant · blind · claim-level)"
-      print -r -- ""
-      cat "$OUT/judge-$e.md"
-    done
-    if (( GROK_ON )); then
-      (( ++j ))
-      print -r -- ""
-      print -r -- "# Judge ${JL[j]}: Grok (neutral · did not compete · via $GROK_VIA · claim-level)"
-      print -r -- ""
-      cat "$OUT/judge-grok.md"
-    fi
-    if (( AGY_ON )); then
-      (( ++j ))
-      print -r -- ""
-      print -r -- "# Judge ${JL[j]}: Antigravity (neutral · did not compete · claim-level)"
-      print -r -- ""
-      cat "$OUT/judge-agy.md"
-    fi
+    print_verdicts
   } > "$OUT/final.md"
 
   VAULT="${AI_DUEL_VAULT:-$HOME/notes}"
