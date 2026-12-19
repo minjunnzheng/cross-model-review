@@ -4,6 +4,7 @@ All notable changes are documented here. Versions follow Semantic Versioning.
 
 ## [Unreleased]
 
+- ai-duel, ai-review: claude and codex now get every prompt on stdin from a `<call>.prompt` file in the run directory (`claude -p` with no prompt argument, `codex exec … -`), never as an argument. Linux caps a single argv string at 128 KiB, so a long prompt failed with "Argument list too long" before the CLI started; a 133 KB ai-duel Round 3 judge prompt never reached codex. macOS has no such cap. xreview already used stdin for both. New regression test `tests/argv-limit.zsh` (run by `tests/smoke.zsh`).
 - ai-review: the per-lens tally reads the checker tables with perl (cell clean-up, and 成立 / 誇大 / 不成立 turned into the English result words) and leaves only the counting to awk; on macOS the awk version did not count a `誇大` row as overstated.
 - xreview: two `start` calls in the same second could share one session directory where the `mkdir` command is not exclusive (uutils coreutils on Ubuntu); the session directory is now claimed with zsh's built-in `zf_mkdir`.
 - ai-review: `-q codex` runs quick mode with codex as the single reviewer.
