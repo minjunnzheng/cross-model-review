@@ -259,32 +259,37 @@ if (( PANEL )); then
   fi
 fi
 
-# Grok judge: CLI mode is a single grok -p turn (read-only sandbox + tools blocked + perl
+# Grok judge: CLI mode is a single grok turn (read-only sandbox + tools blocked + perl
 # alarm for the timeout); API mode goes through the xAI OpenAI-compatible API, with the key
 # passed via a mode-600 curl config file so it never shows up in ps.
+# The prompt never travels as one argv string, which Linux caps at 128 KiB: the CLI reads
+# it with --prompt-file, and the API request body is built from the same file by jq and
+# sent with curl --data-binary @file (kept next to it as <call>.payload.json).
 # Any failure prints a warning and returns 0, so set -e / wait cannot kill the whole duel.
-grok_judge() {  # $1 = verdict prompt; stdout = the verdict text
+grok_judge() {  # $1 = verdict prompt file; stdout = the verdict text
+  local pf="$1"
   if [[ "$GROK_VIA" == "cli" ]]; then
     # The shell stays available (running a real check inside the read-only sandbox is what
     # earns the "tested" evidence level); writing files and web access are blocked;
     # --always-approve stops a headless run from hanging on a permission prompt.
-    local flags=(-p "$1" --max-turns 8 --sandbox read-only --output-format plain
+    local flags=(--prompt-file "$pf" --max-turns 8 --sandbox read-only --output-format plain
                  --always-approve --disallowed-tools "write,edit,web_search,web_fetch"
                  --rules "$LANG_RULE")
     [[ -n "${AI_DUEL_GROK_MODEL:-}" ]] && flags+=(-m "$AI_DUEL_GROK_MODEL")
     perl -e 'alarm shift; exec @ARGV' "${AI_DUEL_GROK_TIMEOUT:-300}" \
-      "$GROK_BIN" "${flags[@]}" 2>/dev/null || print -r -- "⚠️ Grok CLI verdict failed (timeout or error)"
+      "$GROK_BIN" "${flags[@]}" < /dev/null 2>/dev/null || print -r -- "⚠️ Grok CLI verdict failed (timeout or error)"
     return 0
   fi
   local model="${AI_DUEL_GROK_MODEL:-${GROK_MODEL:-grok-4.7}}"
-  local cfg payload resp content
+  local cfg body="${pf%.prompt}.payload.json" resp content
   cfg="$(mktemp)" && chmod 600 "$cfg"
   print -r -- "header = \"Authorization: Bearer $XAI_API_KEY\"" > "$cfg"
-  payload="$(jq -n --arg m "$model" --arg p "$1" \
-    '{model:$m, messages:[{role:"user",content:$p}], temperature:0.2, max_tokens:16384}')"
+  # -R -s reads the whole file as one raw string: the prompt exactly as written, any size.
+  jq -Rs --arg m "$model" \
+    '{model:$m, messages:[{role:"user",content:.}], temperature:0.2, max_tokens:16384}' < "$pf" > "$body"
   resp="$(curl -sS --max-time "${AI_DUEL_GROK_TIMEOUT:-300}" --config "$cfg" \
     -H "Content-Type: application/json" \
-    -d "$payload" https://api.x.ai/v1/chat/completions 2>&1)" \
+    --data-binary "@$body" https://api.x.ai/v1/chat/completions 2>&1)" \
     || { rm -f "$cfg"; print -r -- "⚠️ Grok verdict failed (network/timeout): $resp"; return 0; }
   rm -f "$cfg"
   content="$(print -r -- "$resp" | jq -r '.choices[0].message.content // empty' 2>/dev/null)"
@@ -304,14 +309,27 @@ grok_judge() {  # $1 = verdict prompt; stdout = the verdict text
 # The guard is not only politeness: a headless agy run cannot ask for permission, so a
 # shell command or a file write is auto-denied and ends the turn with an empty reply.
 # --settings pins agy's Default permission mode whatever the user saved, so that a run
-# never approves an edit by itself (Auto mode can).
-agy_judge() {  # $1 = verdict prompt; stdout = the verdict text
-  local guard='You are a text-only judge: do not use any tool, do not read or write any file, do not run any command — this is a headless run, and a shell command or a file write is auto-denied and ends your turn with no verdict delivered. Output the full verdict directly as plain text. '"$LANG_RULE"
+# never approves an edit by itself (Auto mode can). The text for -p comes from agy_arg
+# (below), which hands a very long prompt over as a file to read.
+agy_judge() {  # $1 = verdict prompt file; stdout = the verdict text
   local flags=(--sandbox --settings '{"agentMode":""}' --model "$AGY_MODEL")
   perl -e 'alarm shift; exec @ARGV' "${AI_DUEL_AGY_TIMEOUT:-300}" \
-    "$AGY_BIN" "${flags[@]}" -p "$guard
+    "$AGY_BIN" "${flags[@]}" -p "$(agy_arg "$AGY_TEXT_GUARD" "$1")" < /dev/null 2>/dev/null \
+    || print -r -- "⚠️ Antigravity verdict failed (timeout or error)"
+  return 0
+}
 
-$1" 2>/dev/null || print -r -- "⚠️ Antigravity verdict failed (timeout or error)"
+# neutral_judges <verdict prompt>: start whichever neutral judges are on, in the background
+# (the caller waits). Each reads the prompt from its own judge-<engine>.prompt file.
+neutral_judges() {
+  if (( GROK_ON )); then
+    print -r -- "$1" > "$OUT/judge-grok.prompt"
+    grok_judge "$OUT/judge-grok.prompt" > "$OUT/judge-grok.md" &
+  fi
+  if (( AGY_ON )); then
+    print -r -- "$1" > "$OUT/judge-agy.prompt"
+    agy_judge "$OUT/judge-agy.prompt" > "$OUT/judge-agy.md" &
+  fi
   return 0
 }
 
@@ -379,6 +397,23 @@ scrub_identity_leaks() {
 # to read instead.
 AGY_READ_GUARD='Tool limits for this run: you can read and search files, and nothing else. Do not run shell commands and do not write or edit files — this is a headless run, such a call is auto-denied and ends your turn at once with nothing delivered. Deliver your whole answer as your reply text.'
 AGY_TEXT_GUARD='You are a text-only judge: do not use any tool, do not read or write any file, do not run any command — this is a headless run, and a shell command or a file write is auto-denied and ends your turn with no verdict delivered. Output the full verdict directly as plain text.'
+# agy_arg <guard> <prompt file>: the text to pass as agy's -p. agy's text print mode takes
+# the prompt only as that argument (stdin needs the stream-json formats), so a prompt over
+# 100000 bytes, near the 128 KiB argv cap once the guard is added, goes in as a path to
+# read instead. Reading that file is a tool call, so that form always carries the read-only
+# guard, also for a judge that otherwise gets the text-only one.
+agy_arg() {
+  if (( $(wc -c < "$2") > 100000 )); then
+    print -r -- "$AGY_READ_GUARD $LANG_RULE
+
+Your full instructions are in this file: $2
+Read that file in full now and follow it exactly."
+  else
+    print -r -- "$1 $LANG_RULE
+
+$(< "$2")"
+  fi
+}
 panel_ask() {   # panel_ask <engine> <out.md> <prompt> [answer|judge]
   local e="$1" out="$2" p="$3" role="${4:-answer}" m="${PMODEL[$1]:-}" err="${2%.md}.err" pf="${2%.md}.prompt"
   local -a f
@@ -411,20 +446,10 @@ panel_ask() {   # panel_ask <engine> <out.md> <prompt> [answer|judge]
       [[ -n "$m" ]] && f+=(-m "$m")
       capped "${PBIN[grok]}" "${f[@]}" > "$out" 2> "$err" || true ;;
     agy)
-      local guard="$AGY_READ_GUARD" body
+      local guard="$AGY_READ_GUARD"
       [[ "$role" == judge ]] && guard="$AGY_TEXT_GUARD"
       print -r -- "$p" > "$pf"
-      if (( $(wc -c < "$pf") > 100000 )); then
-        body="$AGY_READ_GUARD $LANG_RULE
-
-Your full instructions are in this file: $pf
-Read that file in full now and follow it exactly."
-      else
-        body="$guard $LANG_RULE
-
-$p"
-      fi
-      capped "${PBIN[agy]}" --sandbox --settings '{"agentMode":""}' --model "$m" -p "$body" > "$out" 2> "$err" || true ;;
+      capped "${PBIN[agy]}" --sandbox --settings '{"agentMode":""}' --model "$m" -p "$(agy_arg "$guard" "$pf")" > "$out" 2> "$err" || true ;;
   esac
   [[ -f "$out" ]] || : > "$out"
   return 0
@@ -642,8 +667,7 @@ $LANG_RULE"
   (( AGY_ON ))  && JUDGES+=", Antigravity(neutral)"
   echo "▶ Round 3: blind review + claim-level verdict ($NF anonymous answers; judges: $JUDGES)…"
   for e in "${FINAL[@]}"; do panel_ask "$e" "$OUT/judge-$e.md" "$JP_SELF" judge & done
-  if (( GROK_ON )); then grok_judge "$JP_NEUTRAL" > "$OUT/judge-grok.md" & fi
-  if (( AGY_ON ));  then agy_judge  "$JP_NEUTRAL" > "$OUT/judge-agy.md" & fi
+  neutral_judges "$JP_NEUTRAL"
   wait
 
   JUDGE_LOST=(); JUDGE_OK=0
@@ -897,8 +921,7 @@ print -r -- "$JP_SELF" > "$OUT/judge-claude.prompt"
 cp "$OUT/judge-claude.prompt" "$OUT/judge-codex.prompt"
 capped_in "$OUT/judge-claude.prompt" claude "${CLAUDE_FLAGS[@]}" | tee "$OUT/judge-claude.md" | sed 's/^/│Claude│ /' &
 capped_in "$OUT/judge-codex.prompt" codex "${CODEX_FLAGS[@]}" -o "$OUT/judge-codex.md" - > /dev/null 2> "$OUT/judge-codex.err" &
-if (( GROK_ON )); then grok_judge "$JP_NEUTRAL" > "$OUT/judge-grok.md" & fi
-if (( AGY_ON ));  then agy_judge  "$JP_NEUTRAL" > "$OUT/judge-agy.md" & fi
+neutral_judges "$JP_NEUTRAL"
 wait
 
 # Same check as round 1, applied to the judges. A judge that ran out of quota writes

@@ -6,17 +6,21 @@
 #     anything else is a review whose verdict follows FAKE_GROK_MODE (pass | changes).
 #   --output-format plain (ai-duel): plain text long enough to count as an answer.
 #   FAKE_GROK_MODE=fail: no output, an error on stderr, exit status 7, in either format.
+#   FAKE_STDIN_LOG: one line per call, "grok file=<bytes read from --prompt-file>
+#     argmax=<longest argument>", so a test can see the prompt did not come through argv.
 set -eu
 [[ -n "${FAKE_CALL_LOG:-}" ]] && print -r -- grok >> "$FAKE_CALL_LOG"
-fmt=plain; prompt=""
+fmt=plain; prompt=""; fbytes=0; argmax=0
+for a in "$@"; do (( ${#a} > argmax )) && argmax=${#a}; done
 while (( $# )); do
   case "$1" in
     --output-format) fmt="${2:-}"; shift ;;
-    --prompt-file) prompt="$(cat "${2:-/dev/null}")"; shift ;;
+    --prompt-file) prompt="$(cat "${2:-/dev/null}")"; fbytes=$(wc -c < "${2:-/dev/null}" | tr -d ' '); shift ;;
     -p) prompt="${2:-}"; shift ;;
   esac
   shift
 done
+[[ -n "${FAKE_STDIN_LOG:-}" ]] && print -r -- "grok file=$fbytes argmax=$argmax" >> "$FAKE_STDIN_LOG"
 [[ -n "$prompt" ]] || { print -u2 "fake grok: no prompt"; exit 2; }
 mode="${FAKE_GROK_MODE:-pass}"
 [[ "$mode" == fail ]] && { print -u2 -- 'fake grok failure: rate limited'; exit 7; }

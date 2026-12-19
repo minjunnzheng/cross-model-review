@@ -554,6 +554,6 @@ pass "xreview one-entry --reviewers and XREVIEW_REVIEWERS precedence"
 # on stdin. Kept in its own file so it can also run alone.
 zsh "$ROOT/tests/argv-limit.zsh" > "$SCRATCH/argv-limit.out" 2>&1 \
   || fail "tests/argv-limit.zsh: $(tail -5 "$SCRATCH/argv-limit.out")"
-pass "prompts over 128 KiB reach claude and codex on stdin (tests/argv-limit.zsh)"
+pass "prompts over 128 KiB reach every model call outside argv (tests/argv-limit.zsh)"
 
 print "PASS: all smoke tests"

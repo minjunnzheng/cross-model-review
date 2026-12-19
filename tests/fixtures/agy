@@ -5,16 +5,29 @@
 #   FAKE_AGY_MODE=denied  what a headless run does when a tool call needs permission:
 #                         empty reply, the call listed in denied_actions, exit status 0
 #   FAKE_AGY_MODE=error   a failed run: status ERROR, the reason in .error, exit status 1
-# The prompt must arrive as the argument of -p; agy reads none from stdin.
+# The prompt must arrive as the argument of -p; agy reads none from stdin. A caller with a
+# prompt too long for one argv string passes a -p that names a file to read instead;
+# FAKE_STDIN_LOG gets one line per call, "agy file=<bytes of that file, 0 if none>
+# argmax=<longest argument>".
 set -eu
 [[ -n "${FAKE_CALL_LOG:-}" ]] && print -r -- agy >> "$FAKE_CALL_LOG"
-prompt=""; json=0
+prompt=""; json=0; argmax=0
+for a in "$@"; do (( ${#a} > argmax )) && argmax=${#a}; done
 while (( $# )); do
   if [[ "$1" == "-p" ]]; then prompt="${2:-}"; shift; fi
   [[ "$1" == "--output-format" && "${2:-}" == json ]] && json=1
   shift
 done
 [[ -n "$prompt" ]] || { print -u2 "flag needs an argument: -p"; exit 2; }
+if [[ -n "${FAKE_STDIN_LOG:-}" ]]; then
+  fbytes=0
+  if [[ "$prompt" == *'Your full instructions are in this file: '* ]]; then
+    f="${${prompt#*Your full instructions are in this file: }%%$'\n'*}"
+    [[ -f "$f" ]] || { print -u2 "fake agy: instruction file not found: $f"; exit 3; }
+    fbytes=$(wc -c < "$f" | tr -d ' ')
+  fi
+  print -r -- "agy file=$fbytes argmax=$argmax" >> "$FAKE_STDIN_LOG"
+fi
 # ai-duel uses the default text output: plain text, long enough to count as an answer.
 if (( ! json )); then
   [[ "${FAKE_AGY_MODE:-pass}" == pass ]] || { print -u2 -- 'fake agy failure: quota exhausted'; exit 1; }

@@ -236,13 +236,25 @@ run_codex() {  # $1 = call name, $2 = prompt
 # agy -p --output-format json prints one object: the reply in .response, the reason
 # of a failed run in .error, and tool calls headless mode had to deny in .denied_actions.
 # Its usage counts cached input apart from input_tokens and thinking inside output_tokens,
-# which is already the meaning of the usage.tsv columns. The prompt can only be passed as
-# the argument of -p (no stdin, no prompt file).
+# which is already the meaning of the usage.tsv columns. In text print mode agy takes the
+# prompt only as the argument of -p (stdin needs the stream-json formats), and Linux caps
+# one argv string at 128 KiB. So the prompt is always written to <call>.prompt, and one
+# over 100000 bytes is handed over as that file's path to read; AGY_GUARD already allows
+# reading files, so the guard stays the same in both forms.
 run_agy() {  # $1 = call name, $2 = prompt
-  local t0=$SECONDS
-  capped agy "${AGY_FLAGS[@]}" -p "$AGY_GUARD
+  local t0=$SECONDS pf="$OUT/$1.prompt" body
+  print -r -- "$2" > "$pf"
+  if (( $(wc -c < "$pf") > 100000 )); then
+    body="$AGY_GUARD
 
-$2" < /dev/null > "$OUT/$1.json" 2>> "$OUT/agy-stderr.log" || true
+Your full instructions are in this file: $pf
+Read that file in full now and follow it exactly."
+  else
+    body="$AGY_GUARD
+
+$2"
+  fi
+  capped agy "${AGY_FLAGS[@]}" -p "$body" < /dev/null > "$OUT/$1.json" 2>> "$OUT/agy-stderr.log" || true
   jq -r '(.response // "") | select(length > 0)' "$OUT/$1.json" > "$OUT/$1.md" 2> /dev/null || : > "$OUT/$1.md"
   [[ -s "$OUT/$1.md" ]] || jq -r '(.error // empty), ((.denied_actions // []) | map(.action) | if length > 0 then "tool call auto-denied in headless mode: " + join(", ") else empty end)' \
       "$OUT/$1.json" 2> /dev/null | tail -1 | sed "s/^/[$1] /" >> "$OUT/agy.err"

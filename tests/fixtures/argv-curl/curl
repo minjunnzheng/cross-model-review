@@ -1,0 +1,17 @@
+#!/usr/bin/env zsh
+# Fake curl for the ai-duel grok API judge (tests/argv-limit.zsh): the request body must
+# come from a file (--data-binary @file), never as an argument, because Linux caps one
+# argv string at 128 KiB. Logs "curl file=<bytes of the prompt inside the body>
+# argmax=<longest argument>" to FAKE_STDIN_LOG and answers like the xAI chat API.
+# Kept in its own directory so no other test finds a curl here.
+set -eu
+body=""; argmax=0
+for a in "$@"; do (( ${#a} > argmax )) && argmax=${#a}; done
+while (( $# )); do
+  [[ "$1" == --data-binary && "${2:-}" == @* ]] && { body="${2#@}"; shift; }
+  shift
+done
+[[ -n "$body" && -f "$body" ]] || { print -u2 "fake curl: no --data-binary @file body"; exit 2; }
+n=$(jq -j '.messages[0].content' "$body" | wc -c | tr -d ' ')
+[[ -n "${FAKE_STDIN_LOG:-}" ]] && print -r -- "curl file=$n argmax=$argmax" >> "$FAKE_STDIN_LOG"
+jq -cn '{choices: [{message: {content: "Fake API verdict: the claim about the read order holds, the claim about retries is uncertain without a test, and the lock claim needs a source before it counts."}}]}'
