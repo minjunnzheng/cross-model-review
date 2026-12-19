@@ -550,4 +550,10 @@ grep -q '^reviewers=' "$XP3"/.xreview/*-flagwins/meta && fail "--reviewer did no
 expect_fail "$ROOT/bin/xreview" round --session "$XS3" --retry 2> /dev/null
 pass "xreview one-entry --reviewers and XREVIEW_REVIEWERS precedence"
 
+# Prompts over the 128 KiB Linux cap on one argv string reach every claude and codex call
+# on stdin. Kept in its own file so it can also run alone.
+zsh "$ROOT/tests/argv-limit.zsh" > "$SCRATCH/argv-limit.out" 2>&1 \
+  || fail "tests/argv-limit.zsh: $(tail -5 "$SCRATCH/argv-limit.out")"
+pass "prompts over 128 KiB reach claude and codex on stdin (tests/argv-limit.zsh)"
+
 print "PASS: all smoke tests"
